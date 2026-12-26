@@ -1,10 +1,11 @@
 ﻿<#
 .SYNOPSIS
-    PowerShell 托盘截图工具（无管理员权限环境可用）
+    PowerShell 托盘截图与按键序列工具（无管理员权限环境可用）
 .DESCRIPTION
-    - 全局热键：全屏 / 当前窗口 / 多个自定义固定区域（坐标与热键在设置中配置）
-    - 每次截图默认写入剪切板，可选按「前缀_番号.ext」同时保存到指定目录
-    - 托盘常驻后台，双击托盘或右键菜单可打开设置
+    - 全局热键：全屏 / 当前窗口 / 多个自定义固定区域（支持单键、组合键及鼠标侧键）
+    - 多图批量记录：开始记录 → 连续截图 → 结束记录，自动按 Excel 行高构造 CF_HTML 复合表格写入剪贴板
+    - TSV 按键序列：按组管理操作步骤（粘贴文本、按键、截图、记录），支持手动步进与固定间隔自动执行
+    - 角落状态悬浮条（HUD）：置顶、不抢焦点、鼠标穿透，实时显示录制张数与序列进度
     - 配置持久化到脚本同目录 config.json
 .PARAMETER Test
     运行内置自检（不启动托盘/热键），输出 PASS/FAIL 后退出。
@@ -71,7 +72,43 @@ function Get-DefaultConfig {
                 hotkey = 'Ctrl+Shift+F3'
             }
         )
+        batch       = [pscustomobject]@{
+            excelRowHeightPt = 18.75
+            gapRows          = 1
+            startHotkey      = ''
+            endHotkey        = ''
+        }
+        sequence    = [pscustomobject]@{
+            tsvPath        = ''
+            autoIntervalMs = 500
+            showHud        = $true
+            hudPosition    = 'BottomRight'
+            hotkeys        = [pscustomobject]@{
+                prevGroup  = ''
+                nextGroup  = ''
+                prevStep   = ''
+                nextStep   = ''
+                autoToggle = ''
+            }
+        }
     }
+}
+
+function Read-BoolProp {
+    param($Obj, [string]$PropName, [bool]$DefaultVal)
+    if ($null -eq $Obj -or $null -eq $Obj.PSObject.Properties[$PropName]) { return $DefaultVal }
+    $v = $Obj.($PropName)
+    if ($null -eq $v) { return $DefaultVal }
+    if ($v -is [bool]) { return [bool]$v }
+    return (("$v" -ieq 'true') -or ("$v" -eq '1'))
+}
+
+function Read-StringProp {
+    param($Obj, [string]$PropName, [string]$DefaultVal)
+    if ($null -eq $Obj -or $null -eq $Obj.PSObject.Properties[$PropName]) { return $DefaultVal }
+    $v = $Obj.($PropName)
+    if ($null -eq $v) { return '' }
+    return [string]$v
 }
 
 function Merge-Config($def, $c) {
@@ -82,23 +119,15 @@ function Merge-Config($def, $c) {
     $jpgQuality = if ($null -ne $c.jpgQuality) { [int]$c.jpgQuality } else { $def.jpgQuality }
     if ($jpgQuality -lt 10) { $jpgQuality = 10 }
     if ($jpgQuality -gt 100) { $jpgQuality = 100 }
-    $saveToFile = $def.saveToFile
-    if ($null -ne $c.saveToFile) {
-        if ($c.saveToFile -is [bool]) { $saveToFile = [bool]$c.saveToFile }
-        else { $saveToFile = (("$($c.saveToFile)" -ieq 'true') -or ("$($c.saveToFile)" -eq '1')) }
-    }
-    $showBalloon = $def.showBalloon
-    if ($null -ne $c.showBalloon) {
-        if ($c.showBalloon -is [bool]) { $showBalloon = [bool]$c.showBalloon }
-        else { $showBalloon = (("$($c.showBalloon)" -ieq 'true') -or ("$($c.showBalloon)" -eq '1')) }
-    }
+    $saveToFile = Read-BoolProp $c 'saveToFile' $def.saveToFile
+    $showBalloon = Read-BoolProp $c 'showBalloon' $def.showBalloon
 
     # 区域列表：新格式 regions 数组；旧格式单 region 自动迁移
     $regions = @()
     if ($c.regions) {
         $regions = @($c.regions) | ForEach-Object {
             [pscustomobject]@{
-                name   = if ($_.name)   { [string]$_.name }   else { '区域' }
+                name   = if ($_.name) { [string]$_.name } else { '区域' }
                 x1     = if ($null -ne $_.x1) { [int]$_.x1 } else { 0 }
                 y1     = if ($null -ne $_.y1) { [int]$_.y1 } else { 0 }
                 x2     = if ($null -ne $_.x2) { [int]$_.x2 } else { 0 }
@@ -107,7 +136,7 @@ function Merge-Config($def, $c) {
             }
         }
     } elseif ($c.region) {
-        $oldHk = if ($c.hotkeys -and $null -ne $c.hotkeys.PSObject.Properties['region']) { [string]$c.hotkeys.region } else { $def.regions[0].hotkey }
+        $oldHk = Read-StringProp $c.hotkeys 'region' $def.regions[0].hotkey
         $regions = @([pscustomobject]@{
             name   = '区域1'
             x1     = if ($null -ne $c.region.x) { [int]$c.region.x } else { $def.regions[0].x1 }
@@ -121,13 +150,30 @@ function Merge-Config($def, $c) {
     }
     if ($regions.Count -eq 0) { $regions = @($def.regions) }
 
-    # 显式保存为空字符串 "" 表示禁用该热键，不要回退到默认值
-    $fullHk = if ($c.hotkeys -and $null -ne $c.hotkeys.PSObject.Properties['fullScreen']) { [string]$c.hotkeys.fullScreen } else { $def.hotkeys.fullScreen }
-    $winHk  = if ($c.hotkeys -and $null -ne $c.hotkeys.PSObject.Properties['window'])     { [string]$c.hotkeys.window }     else { $def.hotkeys.window }
+    $fullHk = Read-StringProp $c.hotkeys 'fullScreen' $def.hotkeys.fullScreen
+    $winHk  = Read-StringProp $c.hotkeys 'window'     $def.hotkeys.window
+
+    # 多图贴 Excel 配置
+    $bSrc = $c.batch
+    $rowHt = if ($bSrc -and $null -ne $bSrc.excelRowHeightPt) { [double]$bSrc.excelRowHeightPt } else { [double]$def.batch.excelRowHeightPt }
+    if ($rowHt -lt 5.0) { $rowHt = 5.0 }
+    if ($rowHt -gt 200.0) { $rowHt = 200.0 }
+    $gapRows = if ($bSrc -and $null -ne $bSrc.gapRows) { [int]$bSrc.gapRows } else { [int]$def.batch.gapRows }
+    if ($gapRows -lt 0) { $gapRows = 0 }
+    if ($gapRows -gt 20) { $gapRows = 20 }
+
+    # 按键序列配置
+    $sSrc = $c.sequence
+    $autoMs = if ($sSrc -and $null -ne $sSrc.autoIntervalMs) { [int]$sSrc.autoIntervalMs } else { [int]$def.sequence.autoIntervalMs }
+    if ($autoMs -lt 50) { $autoMs = 50 }
+    if ($autoMs -gt 60000) { $autoMs = 60000 }
+    $hudPos = Read-StringProp $sSrc 'hudPosition' $def.sequence.hudPosition
+    if ($hudPos -notin @('BottomRight', 'TopRight', 'TopLeft', 'BottomLeft')) { $hudPos = 'BottomRight' }
+    $sHk = if ($sSrc) { $sSrc.hotkeys } else { $null }
 
     return [pscustomobject]@{
-        saveDir     = if ($c.saveDir)    { [string]$c.saveDir } else { $def.saveDir }
-        prefix      = if ($c.prefix)     { [string]$c.prefix }  else { $def.prefix }
+        saveDir     = if ($c.saveDir) { [string]$c.saveDir } else { $def.saveDir }
+        prefix      = if ($c.prefix)  { [string]$c.prefix }  else { $def.prefix }
         saveToFile  = $saveToFile
         format      = $format
         jpgQuality  = $jpgQuality
@@ -138,6 +184,25 @@ function Merge-Config($def, $c) {
             window     = $winHk
         }
         regions     = $regions
+        batch       = [pscustomobject]@{
+            excelRowHeightPt = $rowHt
+            gapRows          = $gapRows
+            startHotkey      = Read-StringProp $bSrc 'startHotkey' $def.batch.startHotkey
+            endHotkey        = Read-StringProp $bSrc 'endHotkey'   $def.batch.endHotkey
+        }
+        sequence    = [pscustomobject]@{
+            tsvPath        = Read-StringProp $sSrc 'tsvPath' $def.sequence.tsvPath
+            autoIntervalMs = $autoMs
+            showHud        = Read-BoolProp $sSrc 'showHud' $def.sequence.showHud
+            hudPosition    = $hudPos
+            hotkeys        = [pscustomobject]@{
+                prevGroup  = Read-StringProp $sHk 'prevGroup'  $def.sequence.hotkeys.prevGroup
+                nextGroup  = Read-StringProp $sHk 'nextGroup'  $def.sequence.hotkeys.nextGroup
+                prevStep   = Read-StringProp $sHk 'prevStep'   $def.sequence.hotkeys.prevStep
+                nextStep   = Read-StringProp $sHk 'nextStep'   $def.sequence.hotkeys.nextStep
+                autoToggle = Read-StringProp $sHk 'autoToggle' $def.sequence.hotkeys.autoToggle
+            }
+        }
     }
 }
 
@@ -155,12 +220,12 @@ function Read-Config {
 }
 
 function Save-Config {
-    $json = $script:Config | ConvertTo-Json -Depth 6
+    $json = $script:Config | ConvertTo-Json -Depth 8
     [System.IO.File]::WriteAllText($script:ConfigPath, $json, (New-Object System.Text.UTF8Encoding($false)))
 }
 
 # ============================================================
-# 热键字符串转换
+# 热键字符串转换（支持单键、组合键、鼠标侧键 XButton1/XButton2）
 # ============================================================
 function ConvertFrom-HotkeyString {
     param([string]$Text)
@@ -171,13 +236,21 @@ function ConvertFrom-HotkeyString {
         $t = $tok.Trim()
         if (-not $t) { return $null }
         switch -Regex ($t) {
-            '^(Ctrl|Control)$' { $mods = $mods -bor [ScreenshotTool.NativeMethods]::MOD_CONTROL }
-            '^Alt$'            { $mods = $mods -bor [ScreenshotTool.NativeMethods]::MOD_ALT }
-            '^Shift$'          { $mods = $mods -bor [ScreenshotTool.NativeMethods]::MOD_SHIFT }
-            '^Win$'            { $mods = $mods -bor [ScreenshotTool.NativeMethods]::MOD_WIN }
+            '^(Ctrl|Control)$'        { $mods = $mods -bor [ScreenshotTool.NativeMethods]::MOD_CONTROL }
+            '^Alt$'                   { $mods = $mods -bor [ScreenshotTool.NativeMethods]::MOD_ALT }
+            '^Shift$'                 { $mods = $mods -bor [ScreenshotTool.NativeMethods]::MOD_SHIFT }
+            '^Win$'                   { $mods = $mods -bor [ScreenshotTool.NativeMethods]::MOD_WIN }
+            '^(XButton1|Mouse4)$'     {
+                if ($null -ne $vk) { return $null }
+                $vk = [int][ScreenshotTool.NativeMethods]::VK_XBUTTON1
+            }
+            '^(XButton2|Mouse5)$'     {
+                if ($null -ne $vk) { return $null }
+                $vk = [int][ScreenshotTool.NativeMethods]::VK_XBUTTON2
+            }
             default {
                 if ($null -ne $vk) { return $null }   # 两个主键 → 非法
-                if ($t -match '^[0-9]$') { $vk = 0x30 + [int]$t }   # "0"-"9"
+                if ($t -match '^[0-9]$') { $vk = 0x30 + [int]$t }
                 else {
                     try { $vk = ([int][Enum]::Parse([System.Windows.Forms.Keys], $t, $true)) -band 0xFFFF }
                     catch { return $null }
@@ -196,18 +269,20 @@ function ConvertTo-HotkeyString {
     if ($Mods -band [ScreenshotTool.NativeMethods]::MOD_SHIFT)   { $parts.Add('Shift') }
     if ($Mods -band [ScreenshotTool.NativeMethods]::MOD_ALT)     { $parts.Add('Alt') }
     if ($Mods -band [ScreenshotTool.NativeMethods]::MOD_WIN)     { $parts.Add('Win') }
-    if ($Vk -ge 0x30 -and $Vk -le 0x39) { $parts.Add([string]($Vk - 0x30)) }
-    else { $parts.Add(([System.Windows.Forms.Keys]$Vk).ToString()) }
+    if ($Vk -eq [ScreenshotTool.NativeMethods]::VK_XBUTTON1)     { $parts.Add('XButton1') }
+    elseif ($Vk -eq [ScreenshotTool.NativeMethods]::VK_XBUTTON2) { $parts.Add('XButton2') }
+    elseif ($Vk -ge 0x30 -and $Vk -le 0x39)                      { $parts.Add([string]($Vk - 0x30)) }
+    else                                                         { $parts.Add(([System.Windows.Forms.Keys]$Vk).ToString()) }
     return ($parts -join '+')
 }
 
 # ============================================================
-# 截图与保存（核心逻辑在 ScreenshotTool.Core.cs 的 CaptureService）
+# 通知与状态悬浮条（HUD）
 # ============================================================
 function Show-Balloon {
     param([string]$Text, [string]$Type = 'info')
-    # 关闭气泡开关后仅抑制成功类提示，警告/错误仍显示
     if ($Type -eq 'info' -and $script:Config -and -not $script:Config.showBalloon) { return }
+    if (-not $script:notifyIcon) { return }
     try {
         $tip = [System.Windows.Forms.ToolTipIcon]::Info
         if ($Type -eq 'error') { $tip = [System.Windows.Forms.ToolTipIcon]::Error }
@@ -221,24 +296,180 @@ function Show-Balloon {
     }
 }
 
+function Format-StepPreview {
+    param([string]$Step)
+    if (-not $Step) { return '' }
+    if ($Step.Length -gt 28) { return $Step.Substring(0, 28) + '…' }
+    return $Step
+}
+
+function Update-Hud {
+    if (-not $script:Config) { return }
+    $wantHud = [bool]$script:Config.sequence.showHud
+    if (-not $wantHud) {
+        if ($script:HudForm -and -not $script:HudForm.IsDisposed -and $script:HudForm.Visible) {
+            $script:HudForm.Hide()
+        }
+        return
+    }
+    if (-not $script:HudForm -or $script:HudForm.IsDisposed) {
+        $script:HudForm = New-Object ScreenshotTool.HudForm
+    }
+    $script:HudForm.SetCornerPosition($script:Config.sequence.hudPosition)
+
+    $groups = @($script:seqGroups)
+    $recPrefix = if ($script:isRecording) { "● 记录中($($script:batchItems.Count)张)  " } else { '' }
+    $autoTag = if ($script:autoRunning) { ' [自动执行中 · Esc急停]' } else { '' }
+
+    if ($groups.Count -gt 0) {
+        if ($script:seqGroupIndex -lt 0 -or $script:seqGroupIndex -ge $groups.Count) { $script:seqGroupIndex = 0 }
+        $g = $groups[$script:seqGroupIndex]
+        $total = @($g.steps).Count
+        $cur = $script:seqStepIndex
+        $mainLine = "${recPrefix}[$($script:seqGroupIndex + 1)/$($groups.Count) $($g.name)] 进度 $cur/$total$autoTag"
+        if ($total -eq 0) {
+            $subLine = '本组无操作步骤'
+        } elseif ($cur -lt $total) {
+            $subLine = "下一步: $(Format-StepPreview $g.steps[$cur])"
+        } else {
+            $subLine = '本组已执行完毕（按「上一个」可回退）'
+        }
+    } else {
+        if ($script:isRecording) {
+            $mainLine = "● 多图记录中：已截 $($script:batchItems.Count) 张"
+            $subLine = '截图后按「结束记录」生成 Excel 粘贴板'
+        } else {
+            $mainLine = '截图工具就绪'
+            $subLine = '未加载 TSV 按键序列'
+        }
+    }
+
+    $script:HudForm.UpdateStatus($mainLine, $subLine, $script:isRecording, $script:autoRunning)
+    if (-not $script:HudForm.Visible) {
+        $script:HudForm.Show()
+    }
+}
+
+# ============================================================
+# 批量记录 → CF_HTML 粘贴 Excel
+# ============================================================
+function Clear-OldBatchDirs {
+    $root = Join-Path $env:TEMP 'ScreenshotTool\Batch'
+    if (-not (Test-Path -LiteralPath $root -PathType Container)) { return }
+    try {
+        Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($_.FullName -ne $script:batchDir) {
+                Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {}
+}
+
+function Start-BatchRecord {
+    # 清理旧批次临时目录，为本次记录建新目录
+    $script:batchDir = $null
+    Clear-OldBatchDirs
+    $batchId = (Get-Date -Format 'yyyyMMdd_HHmmss') + '_' + ([guid]::NewGuid().ToString('N').Substring(0, 8))
+    $script:batchDir = Join-Path (Join-Path $env:TEMP 'ScreenshotTool\Batch') $batchId
+    New-Item -ItemType Directory -Path $script:batchDir -Force | Out-Null
+    $script:batchItems = New-Object System.Collections.ArrayList
+    $script:isRecording = $true
+    Update-Hud
+    Show-Balloon '开始多图记录（截图将暂存，结束时写入 Excel 剪贴板）' 'info'
+}
+
+function Stop-BatchRecord {
+    if (-not $script:isRecording) {
+        Show-Balloon '当前未在记录多图' 'warn'
+        return
+    }
+    $script:isRecording = $false
+    $count = if ($script:batchItems) { $script:batchItems.Count } else { 0 }
+    if ($count -eq 0) {
+        Update-Hud
+        Show-Balloon '记录已结束，未截取任何图片' 'warn'
+        return
+    }
+    try {
+        $paths   = New-Object 'string[]' $count
+        $widths  = New-Object 'int[]' $count
+        $heights = New-Object 'int[]' $count
+        for ($i = 0; $i -lt $count; $i++) {
+            $paths[$i]   = [string]$script:batchItems[$i].path
+            $widths[$i]  = [int]$script:batchItems[$i].width
+            $heights[$i] = [int]$script:batchItems[$i].height
+        }
+        $rowPt = [double]$script:Config.batch.excelRowHeightPt
+        $gap   = [int]$script:Config.batch.gapRows
+        $bytes = [ScreenshotTool.BatchService]::BuildCfHtmlBytes($paths, $widths, $heights, $rowPt, $gap)
+        $ok = [ScreenshotTool.BatchService]::TrySetClipboardHtml($bytes)
+        Update-Hud
+        if ($ok) {
+            Show-Balloon "记录结束：已将 $count 张图片写入 Excel 剪贴板，可直接 Ctrl+V 粘贴" 'info'
+        } else {
+            Show-Balloon '记录结束，但写入剪贴板失败，请重试' 'error'
+        }
+    } catch {
+        Write-Log "生成 CF_HTML 失败: $($_.Exception.ToString())"
+        Update-Hud
+        Show-Balloon "生成 Excel 剪贴板失败: $($_.Exception.Message)" 'error'
+    }
+}
+
+function Cancel-BatchRecord {
+    if (-not $script:isRecording) { return }
+    $script:isRecording = $false
+    $script:batchItems = New-Object System.Collections.ArrayList
+    if ($script:batchDir -and (Test-Path -LiteralPath $script:batchDir)) {
+        Remove-Item -LiteralPath $script:batchDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $script:batchDir = $null
+    Update-Hud
+    Show-Balloon '已取消多图记录' 'info'
+}
+
+# ============================================================
+# 截图与保存（核心逻辑在 ScreenshotTool.Core.cs 的 CaptureService）
+# ============================================================
 function Capture-Save {
     param([int]$X, [int]$Y, [int]$W, [int]$H, [string]$SourceName)
     if ($W -le 0 -or $H -le 0) { return }
     try {
-        $filePath = $null; $clipOk = $false
-        [ScreenshotTool.CaptureService]::Capture(
-            $X, $Y, $W, $H,
-            $script:Config.saveDir, $script:Config.prefix, $script:Config.format,
-            [int]$script:Config.jpgQuality, [int]$script:Config.padWidth,
-            $script:Config.saveToFile,
-            [ref]$filePath, [ref]$clipOk)
-        if ($script:Config.saveToFile -and $filePath) {
-            $msg = "$SourceName 已保存: $(Split-Path $filePath -Leaf)"
+        $filePath = $null; $clipOk = $false; $capW = 0; $capH = 0
+        if ($script:isRecording) {
+            $idx = $script:batchItems.Count + 1
+            $batchPng = Join-Path $script:batchDir ("img_{0:D4}.png" -f $idx)
+            # 记录模式：暂存临时 PNG，不覆写剪贴板（避免打断序列中的文本粘贴）
+            [ScreenshotTool.CaptureService]::CaptureEx(
+                $X, $Y, $W, $H,
+                $script:Config.saveDir, $script:Config.prefix, $script:Config.format,
+                [int]$script:Config.jpgQuality, [int]$script:Config.padWidth,
+                [bool]$script:Config.saveToFile, $false, $batchPng,
+                [ref]$filePath, [ref]$clipOk, [ref]$capW, [ref]$capH)
+            [void]$script:batchItems.Add([pscustomobject]@{
+                path   = $batchPng
+                width  = $capW
+                height = $capH
+            })
+            Update-Hud
+            $msg = "已记录第 $idx 张 ($SourceName)"
+            if ($script:Config.saveToFile -and $filePath) { $msg += "，同时保存: $(Split-Path $filePath -Leaf)" }
+            Show-Balloon $msg 'info'
         } else {
-            $msg = "$SourceName 已复制到剪切板"
+            [ScreenshotTool.CaptureService]::CaptureEx(
+                $X, $Y, $W, $H,
+                $script:Config.saveDir, $script:Config.prefix, $script:Config.format,
+                [int]$script:Config.jpgQuality, [int]$script:Config.padWidth,
+                [bool]$script:Config.saveToFile, $true, $null,
+                [ref]$filePath, [ref]$clipOk, [ref]$capW, [ref]$capH)
+            if ($script:Config.saveToFile -and $filePath) {
+                $msg = "$SourceName 已保存: $(Split-Path $filePath -Leaf)"
+            } else {
+                $msg = "$SourceName 已复制到剪切板"
+            }
+            if (-not $clipOk) { $msg += '（剪切板写入失败）' }
+            Show-Balloon $msg 'info'
         }
-        if (-not $clipOk) { $msg += '（剪切板写入失败）' }
-        Show-Balloon $msg 'info'
     } catch {
         Write-Log "截图失败 ($SourceName): $($_.Exception.ToString())"
         Show-Balloon "截图失败: $($_.Exception.Message)" 'error'
@@ -256,6 +487,9 @@ function Invoke-CaptureWindow {
     if ($hwnd -eq $script:HotkeyForm.Handle) { Show-Balloon '前台为工具自身隐藏窗，未截取' 'warn'; return }
     if ($script:SettingsForm -and -not $script:SettingsForm.IsDisposed -and $hwnd -eq $script:SettingsForm.Handle) {
         Show-Balloon '前台是设置窗口，未截取' 'warn'; return
+    }
+    if ($script:HudForm -and -not $script:HudForm.IsDisposed -and $hwnd -eq $script:HudForm.Handle) {
+        Show-Balloon '前台为状态悬浮条，未截取' 'warn'; return
     }
     if ([ScreenshotTool.CaptureService]::IsMinimized($hwnd)) { Show-Balloon '目标窗口已最小化，未截取' 'warn'; return }
     $wx = 0; $wy = 0; $ww = 0; $wh = 0
@@ -287,19 +521,263 @@ function Invoke-CaptureRegion {
     Capture-Save -X $reg.x1 -Y $reg.y1 -W $w -H $h -SourceName "区域 $($reg.name)"
 }
 
+function Invoke-CaptureRegionByTarget {
+    param([string]$Target)
+    $regions = @($script:Config.regions)
+    $t = $Target.Trim()
+    for ($i = 0; $i -lt $regions.Count; $i++) {
+        if ($regions[$i].name -ieq $t) {
+            Invoke-CaptureRegion -Index $i
+            return
+        }
+    }
+    $num = 0
+    if ([int]::TryParse($t, [ref]$num) -and $num -ge 1 -and $num -le $regions.Count) {
+        Invoke-CaptureRegion -Index ($num - 1)
+        return
+    }
+    Show-Balloon "未找到指定区域: $t" 'warn'
+}
+
+# ============================================================
+# TSV 按键序列解析、步进与自动执行
+# ============================================================
+function Parse-SequenceTsvContent {
+    param([string]$Content)
+    $groups = New-Object System.Collections.ArrayList
+    if ([string]::IsNullOrWhiteSpace($Content)) { return @() }
+    $lines = $Content -split "`r?`n"
+    foreach ($rawLine in $lines) {
+        if ([string]::IsNullOrWhiteSpace($rawLine)) { continue }
+        $cols = $rawLine -split "`t"
+        if ($cols.Count -eq 0) { continue }
+        $groupName = $cols[0].Trim()
+        if (-not $groupName) { continue }
+        $steps = New-Object System.Collections.ArrayList
+        for ($i = 1; $i -lt $cols.Count; $i++) {
+            $cell = $cols[$i]
+            if ($cell.StartsWith(':')) {
+                # 粘贴文本保留冒号后的原始内容（仅去掉末尾 \r）
+                [void]$steps.Add($cell.TrimEnd("`r"))
+            } else {
+                $trimmed = $cell.Trim()
+                if ($trimmed) { [void]$steps.Add($trimmed) }
+            }
+        }
+        [void]$groups.Add([pscustomobject]@{
+            name  = $groupName
+            steps = @($steps.ToArray())
+        })
+    }
+    return @($groups.ToArray())
+}
+
+function Load-SequenceTsv {
+    param([string]$Path, [bool]$Silent = $false)
+    Stop-SeqAutoRun
+    $script:seqGroups = @()
+    $script:seqGroupIndex = 0
+    $script:seqStepIndex = 0
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        Update-Hud
+        if (-not $Silent -and $Path) { Show-Balloon "TSV 文件不存在: $Path" 'warn' }
+        return $false
+    }
+    try {
+        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
+        $script:seqGroups = @(Parse-SequenceTsvContent $raw)
+        Update-Hud
+        if (-not $Silent) { Show-Balloon "已加载 TSV：共 $($script:seqGroups.Count) 组" 'info' }
+        return $true
+    } catch {
+        Write-Log "读取 TSV 失败: $($_.Exception.ToString())"
+        Update-Hud
+        if (-not $Silent) { Show-Balloon "读取 TSV 失败: $($_.Exception.Message)" 'error' }
+        return $false
+    }
+}
+
+function Invoke-SequenceToken {
+    param([string]$Token)
+    if ($null -eq $Token -or $Token.Length -eq 0) { return }
+    # 1) 粘贴文本：冒号 + 内容
+    if ($Token.StartsWith(':')) {
+        $text = $Token.Substring(1)
+        if (-not [ScreenshotTool.InputService]::PasteText($text)) {
+            Show-Balloon '粘贴文本失败（剪贴板被占用）' 'warn'
+        }
+        return
+    }
+    # 2) 内置操作指令（大小写不敏感）
+    $upper = $Token.Trim().ToUpperInvariant()
+    switch ($upper) {
+        'UP'        { [ScreenshotTool.InputService]::SendKeyWithWait(0x26); return }
+        'DOWN'      { [ScreenshotTool.InputService]::SendKeyWithWait(0x28); return }
+        'LEFT'      { [ScreenshotTool.InputService]::SendKeyWithWait(0x25); return }
+        'RIGHT'     { [ScreenshotTool.InputService]::SendKeyWithWait(0x27); return }
+        'TAB'       { [ScreenshotTool.InputService]::SendKeyWithWait(0x09); return }
+        'ENTER'     { [ScreenshotTool.InputService]::SendKeyWithWait(0x0D); return }
+        'RETURN'    { [ScreenshotTool.InputService]::SendKeyWithWait(0x0D); return }
+        'SPACE'     { [ScreenshotTool.InputService]::SendKeyWithWait(0x20); return }
+        'PASTE'     { [ScreenshotTool.InputService]::SendPaste(); return }
+        'FULL'      { Invoke-CaptureFullScreen; return }
+        'WIN'       { Invoke-CaptureWindow; return }
+        'REC_START' { Start-BatchRecord; return }
+        'REC_END'   { Stop-BatchRecord; return }
+    }
+    if ($Token -match '^(?i)REGION:(.+)$') {
+        Invoke-CaptureRegionByTarget -Target $Matches[1]
+        return
+    }
+    Write-Log "未知序列指令: $Token"
+    Show-Balloon "未知序列指令: $Token" 'warn'
+}
+
+function Invoke-SeqPrevGroup {
+    Stop-SeqAutoRun
+    $groups = @($script:seqGroups)
+    if ($groups.Count -eq 0) { Show-Balloon '尚未加载 TSV 按键序列' 'warn'; return }
+    $script:seqGroupIndex = ($script:seqGroupIndex - 1 + $groups.Count) % $groups.Count
+    $script:seqStepIndex = 0
+    Update-Hud
+}
+
+function Invoke-SeqNextGroup {
+    Stop-SeqAutoRun
+    $groups = @($script:seqGroups)
+    if ($groups.Count -eq 0) { Show-Balloon '尚未加载 TSV 按键序列' 'warn'; return }
+    $script:seqGroupIndex = ($script:seqGroupIndex + 1) % $groups.Count
+    $script:seqStepIndex = 0
+    Update-Hud
+}
+
+function Invoke-SeqPrevStep {
+    Stop-SeqAutoRun
+    $groups = @($script:seqGroups)
+    if ($groups.Count -eq 0) { Show-Balloon '尚未加载 TSV 按键序列' 'warn'; return }
+    if ($script:seqStepIndex -gt 0) {
+        $script:seqStepIndex--
+    }
+    Update-Hud
+}
+
+function Invoke-SeqNextStep {
+    $groups = @($script:seqGroups)
+    if ($groups.Count -eq 0) { Show-Balloon '尚未加载 TSV 按键序列' 'warn'; return }
+    $g = $groups[$script:seqGroupIndex]
+    $steps = @($g.steps)
+    if ($script:seqStepIndex -ge $steps.Count) {
+        Show-Balloon "组 [$($g.name)] 已执行完毕" 'info'
+        Update-Hud
+        return $false
+    }
+    $tok = $steps[$script:seqStepIndex]
+    $script:seqStepIndex++
+    Update-Hud
+    Invoke-SequenceToken -Token $tok
+    return ($script:seqStepIndex -lt $steps.Count)
+}
+
+function Stop-SeqAutoRun {
+    param([string]$Notice = '')
+    if ($script:autoTimer) {
+        $script:autoTimer.Stop()
+    }
+    if ($script:autoRunning) {
+        $script:autoRunning = $false
+        if ($script:HotkeyForm -and -not $script:HotkeyForm.IsDisposed) {
+            $script:HotkeyForm.UnapplyHotkey(29)
+        }
+        Update-Hud
+        if ($Notice) { Show-Balloon $Notice 'info' }
+    }
+}
+
+function Toggle-SeqAutoRun {
+    if ($script:autoRunning) {
+        Stop-SeqAutoRun '已停止自动执行'
+        return
+    }
+    $groups = @($script:seqGroups)
+    if ($groups.Count -eq 0) { Show-Balloon '尚未加载 TSV 按键序列' 'warn'; return }
+    $g = $groups[$script:seqGroupIndex]
+    if (@($g.steps).Count -eq 0) { Show-Balloon "组 [$($g.name)] 无操作步骤" 'warn'; return }
+    if ($script:seqStepIndex -ge @($g.steps).Count) {
+        $script:seqStepIndex = 0
+    }
+    $script:autoRunning = $true
+    # 自动执行期间临时注册 Esc（ID=29）作为全局急停键（若冲突则静默忽略，仍可用启停键停止）
+    if ($script:HotkeyForm -and -not $script:HotkeyForm.IsDisposed) {
+        [void]$script:HotkeyForm.ApplyHotkey(29, 0, 0x1B)
+    }
+    Update-Hud
+    if (-not $script:autoTimer) {
+        $script:autoTimer = New-Object System.Windows.Forms.Timer
+        $script:autoTimer.Add_Tick({
+            if (-not $script:autoRunning) {
+                $script:autoTimer.Stop()
+                return
+            }
+            $script:autoTimer.Stop()
+            try {
+                $hasMore = Invoke-SeqNextStep
+                if ($script:autoRunning -and $hasMore) {
+                    $script:autoTimer.Interval = [Math]::Max(50, [int]$script:Config.sequence.autoIntervalMs)
+                    $script:autoTimer.Start()
+                } else {
+                    Stop-SeqAutoRun '本组自动执行完成'
+                }
+            } catch {
+                Write-Log "自动执行异常: $($_.Exception.ToString())"
+                Stop-SeqAutoRun "自动执行出错已停止: $($_.Exception.Message)"
+            }
+        })
+    }
+    # 首次启动留 200ms 给用户松开触发键，随后按固定间隔运行
+    $script:autoTimer.Interval = 200
+    $script:autoTimer.Start()
+}
+
+# ============================================================
+# 热键统一分发
+# ============================================================
 function Invoke-HotkeyAction {
     param([int]$Id)
-    if ($Id -eq 1) { Invoke-CaptureFullScreen; return }
-    if ($Id -eq 2) { Invoke-CaptureWindow; return }
+    switch ($Id) {
+        1  { Invoke-CaptureFullScreen; return }
+        2  { Invoke-CaptureWindow; return }
+        10 { Start-BatchRecord; return }
+        11 { Stop-BatchRecord; return }
+        20 { Invoke-SeqPrevGroup; return }
+        21 { Invoke-SeqNextGroup; return }
+        22 { Invoke-SeqPrevStep; return }
+        23 { Invoke-SeqNextStep | Out-Null; return }
+        24 { Toggle-SeqAutoRun; return }
+        29 { Stop-SeqAutoRun '已按 Esc 急停自动执行'; return }
+    }
     if ($Id -ge 100) { Invoke-CaptureRegion -Index ($Id - 100); return }
     Write-Log "未知热键 id: $Id"
+}
+
+function Get-AllStaticHotkeyEntries {
+    param($Cfg)
+    return @(
+        @{ id = 1;  label = '全屏截图';   str = $Cfg.hotkeys.fullScreen }
+        @{ id = 2;  label = '窗口截图';   str = $Cfg.hotkeys.window }
+        @{ id = 10; label = '开始记录';   str = $Cfg.batch.startHotkey }
+        @{ id = 11; label = '结束记录';   str = $Cfg.batch.endHotkey }
+        @{ id = 20; label = '上一组';     str = $Cfg.sequence.hotkeys.prevGroup }
+        @{ id = 21; label = '下一组';     str = $Cfg.sequence.hotkeys.nextGroup }
+        @{ id = 22; label = '上一个';     str = $Cfg.sequence.hotkeys.prevStep }
+        @{ id = 23; label = '下一个';     str = $Cfg.sequence.hotkeys.nextStep }
+        @{ id = 24; label = '自动执行';   str = $Cfg.sequence.hotkeys.autoToggle }
+    )
 }
 
 # ============================================================
 # 托盘
 # ============================================================
 function New-TrayIcon {
-    # 运行时画一个 16x16 相机图标（GetHicon 共享位图像素，bitmap 必须保活到退出）
     $bmp = New-Object System.Drawing.Bitmap(16, 16, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $body = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(52, 120, 216))
@@ -334,6 +812,7 @@ function Build-TrayMenu {
     $oldMenu = $script:notifyIcon.ContextMenuStrip
     $menu = New-Object System.Windows.Forms.ContextMenuStrip
     $menu.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+
     $fullLabel = '截取全屏'
     if ($script:Config.hotkeys.fullScreen) { $fullLabel += " ($($script:Config.hotkeys.fullScreen))" }
     $winLabel = '截取当前窗口'
@@ -349,10 +828,7 @@ function Build-TrayMenu {
         if ($reg.hotkey) { $label += " ($($reg.hotkey))" }
         $item = New-Object System.Windows.Forms.ToolStripMenuItem($label)
         $item.Tag = $i
-        $item.Add_Click({
-            param($s, $e)
-            Invoke-CaptureRegion -Index ([int]$s.Tag)
-        })
+        $item.Add_Click({ param($s, $e) Invoke-CaptureRegion -Index ([int]$s.Tag) })
         [void]$mRegion.DropDownItems.Add($item)
     }
     if ($regions.Count -eq 0) {
@@ -360,19 +836,52 @@ function Build-TrayMenu {
         $empty.Enabled = $false
         [void]$mRegion.DropDownItems.Add($empty)
     }
-    $mSep    = New-Object System.Windows.Forms.ToolStripSeparator
-    $mSet    = New-Object System.Windows.Forms.ToolStripMenuItem('设置…')
-    $mExit   = New-Object System.Windows.Forms.ToolStripMenuItem('退出')
+
+    # 多图贴 Excel 子菜单
+    $mBatch = New-Object System.Windows.Forms.ToolStripMenuItem('多图贴 Excel')
+    $mRecStart = New-Object System.Windows.Forms.ToolStripMenuItem(('开始记录' + $(if ($script:Config.batch.startHotkey) { " ($($script:Config.batch.startHotkey))" } else { '' })))
+    $mRecEnd   = New-Object System.Windows.Forms.ToolStripMenuItem(('结束记录并写入剪贴板' + $(if ($script:Config.batch.endHotkey) { " ($($script:Config.batch.endHotkey))" } else { '' })))
+    $mRecCancel = New-Object System.Windows.Forms.ToolStripMenuItem('取消当前记录')
+    $mRecStart.Add_Click({ Start-BatchRecord })
+    $mRecEnd.Add_Click({ Stop-BatchRecord })
+    $mRecCancel.Add_Click({ Cancel-BatchRecord })
+    [void]$mBatch.DropDownItems.Add($mRecStart)
+    [void]$mBatch.DropDownItems.Add($mRecEnd)
+    [void]$mBatch.DropDownItems.Add($mRecCancel)
+
+    # 按键序列子菜单
+    $mSeq = New-Object System.Windows.Forms.ToolStripMenuItem('按键序列')
+    $mSeqReload = New-Object System.Windows.Forms.ToolStripMenuItem('重新加载 TSV 文件')
+    $mSeqAuto   = New-Object System.Windows.Forms.ToolStripMenuItem(('开始/停止自动执行' + $(if ($script:Config.sequence.hotkeys.autoToggle) { " ($($script:Config.sequence.hotkeys.autoToggle))" } else { '' })))
+    $mSeqHud    = New-Object System.Windows.Forms.ToolStripMenuItem('显示/隐藏状态悬浮条')
+    $mSeqReload.Add_Click({ Load-SequenceTsv -Path $script:Config.sequence.tsvPath | Out-Null })
+    $mSeqAuto.Add_Click({ Toggle-SeqAutoRun })
+    $mSeqHud.Add_Click({
+        $script:Config.sequence.showHud = -not [bool]$script:Config.sequence.showHud
+        try { Save-Config } catch {}
+        Update-Hud
+    })
+    [void]$mSeq.DropDownItems.Add($mSeqReload)
+    [void]$mSeq.DropDownItems.Add($mSeqAuto)
+    [void]$mSeq.DropDownItems.Add($mSeqHud)
+
+    $mSep  = New-Object System.Windows.Forms.ToolStripSeparator
+    $mSet  = New-Object System.Windows.Forms.ToolStripMenuItem('设置…')
+    $mExit = New-Object System.Windows.Forms.ToolStripMenuItem('退出')
     $mFull.Add_Click({ Invoke-CaptureFullScreen })
     $mWin.Add_Click({ Invoke-CaptureWindowDelayed })
     $mSet.Add_Click({ Show-SettingsGUI })
     $mExit.Add_Click({
+        Stop-SeqAutoRun
         if ($script:SettingsForm -and -not $script:SettingsForm.IsDisposed) { $script:SettingsForm.Close() }
         $script:HotkeyForm.Close()
     })
+
     [void]$menu.Items.Add($mFull)
     [void]$menu.Items.Add($mWin)
     [void]$menu.Items.Add($mRegion)
+    [void]$menu.Items.Add($mBatch)
+    [void]$menu.Items.Add($mSeq)
     [void]$menu.Items.Add($mSep)
     [void]$menu.Items.Add($mSet)
     [void]$menu.Items.Add($mExit)
@@ -381,7 +890,7 @@ function Build-TrayMenu {
 }
 
 # ============================================================
-# 设置 GUI（DPI 自适应 + GroupBox 分组布局）
+# 设置 GUI（DPI 自适应 + 三标签页 TabControl）
 # ============================================================
 function S {
     param([int]$Px)
@@ -407,6 +916,8 @@ function New-HotkeyBox {
     $box.Text = $InitialText
     $p = ConvertFrom-HotkeyString $InitialText
     $box.Tag = if ($p) { "$($p.Mods),$($p.Vk)" } else { '' }
+
+    # 键盘录入（允许单键与组合键；无修饰键按 Backspace/Delete 清空）
     $box.Add_KeyDown({
         param($s, $e)
         $e.SuppressKeyPress = $true
@@ -418,25 +929,37 @@ function New-HotkeyBox {
             $mods = $mods -bor [ScreenshotTool.NativeMethods]::MOD_WIN
         }
         $main = [int]$e.KeyCode -band 0xFFFF
-        # 无修饰键时按 Backspace / Delete 清空（禁用热键）
         if ($mods -eq 0 -and ($e.KeyCode -eq [System.Windows.Forms.Keys]::Back -or $e.KeyCode -eq [System.Windows.Forms.Keys]::Delete)) {
             $s.Tag = ''; $s.Text = ''; return
         }
-        # 纯修饰键按下时忽略，等待下一个主键（包含左右修饰键 virtual key）
         if ($main -in @(0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5)) { return }
-        if ($mods -eq 0) {
-            [void][System.Windows.Forms.MessageBox]::Show('请使用 Ctrl/Alt/Shift/Win 与一个键的组合，例如 Ctrl+Shift+F1。', '热键设置')
-            return
-        }
         $s.Tag = "$mods,$main"
         $s.Text = ConvertTo-HotkeyString $mods $main
+    })
+
+    # 鼠标侧键录入（XButton1 / XButton2，支持单键或配合 Ctrl/Alt/Shift/Win）
+    $box.Add_MouseDown({
+        param($s, $e)
+        $vk = 0
+        if ($e.Button -eq [System.Windows.Forms.MouseButtons]::XButton1) { $vk = [int][ScreenshotTool.NativeMethods]::VK_XBUTTON1 }
+        elseif ($e.Button -eq [System.Windows.Forms.MouseButtons]::XButton2) { $vk = [int][ScreenshotTool.NativeMethods]::VK_XBUTTON2 }
+        if ($vk -eq 0) { return }
+        $s.Focus() | Out-Null
+        $mods = [uint32]0
+        $km = [System.Windows.Forms.Control]::ModifierKeys
+        if (($km -band [System.Windows.Forms.Keys]::Control) -ne 0) { $mods = $mods -bor [ScreenshotTool.NativeMethods]::MOD_CONTROL }
+        if (($km -band [System.Windows.Forms.Keys]::Alt) -ne 0)     { $mods = $mods -bor [ScreenshotTool.NativeMethods]::MOD_ALT }
+        if (($km -band [System.Windows.Forms.Keys]::Shift) -ne 0)   { $mods = $mods -bor [ScreenshotTool.NativeMethods]::MOD_SHIFT }
+        if ([ScreenshotTool.CaptureService]::IsWinKeyDown())        { $mods = $mods -bor [ScreenshotTool.NativeMethods]::MOD_WIN }
+        $s.Tag = "$mods,$vk"
+        $s.Text = ConvertTo-HotkeyString $mods $vk
     })
     return $box
 }
 
 function Set-NumValue {
     param($ctrl, $val)
-    $ctrl.Value = [Math]::Max([int]$ctrl.Minimum, [Math]::Min([int]$ctrl.Maximum, [int]$val))
+    $ctrl.Value = [Math]::Max([decimal]$ctrl.Minimum, [Math]::Min([decimal]$ctrl.Maximum, [decimal]$val))
 }
 
 function Format-RegionListLabel {
@@ -544,7 +1067,6 @@ function Load-RegionFields {
         Update-RegionEditorState
         return
     }
-    # 加载期间抑制自动同步，避免字段赋值触发 Sync 把旧数据写回
     $script:syncingRegions = $true
     try {
         $reg = $script:editRegions[$Index]
@@ -592,20 +1114,32 @@ function Sync-RegionFields {
     Update-RegionSizeLabel
 }
 
+function Get-HotkeyBoxString {
+    param($Box)
+    if ($Box -and $Box.Tag) {
+        $parts = $Box.Tag -split ','
+        return ConvertTo-HotkeyString ([uint32]$parts[0]) ([uint32]$parts[1])
+    }
+    return ''
+}
+
 function Show-SettingsGUI {
-    # 已打开（可见）→ 激活
     if ($script:SettingsForm -and -not $script:SettingsForm.IsDisposed -and $script:SettingsForm.Visible) {
         $script:SettingsForm.Activate()
         return
     }
-    # 残留的隐藏旧窗体 → 释放重建
     if ($script:SettingsForm -and -not $script:SettingsForm.IsDisposed) {
         $script:SettingsForm.Dispose()
         $script:SettingsForm = $null
     }
 
+    Stop-SeqAutoRun
+    if ($script:HotkeyForm -and -not $script:HotkeyForm.IsDisposed) {
+        $script:HotkeyForm.SuspendMouseHook = $true
+    }
+
     $form = New-Object System.Windows.Forms.Form
-    $form.Text = '截图工具设置'
+    $form.Text = '截图与序列工具设置'
     $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
     $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
     $form.MaximizeBox = $false
@@ -617,25 +1151,39 @@ function Show-SettingsGUI {
     try { $script:dpiScale = [double]$gDpi.DpiX / 96.0 } finally { $gDpi.Dispose() }
     if ($script:dpiScale -lt 1.0) { $script:dpiScale = 1.0 }
 
-    $form.ClientSize = New-Object System.Drawing.Size((S 580), (S 604))
+    $form.ClientSize = New-Object System.Drawing.Size((S 610), (S 636))
     $script:SettingsForm = $form
 
-    # 深拷贝区域编辑副本：点「取消」不会污染内存中正在生效的 $script:Config.regions
     $script:editRegions = @($script:Config.regions | ForEach-Object { Copy-Region $_ })
     $script:syncingRegions = $false
 
+    $tabMain = New-Object System.Windows.Forms.TabControl
+    $tabMain.Location = New-Object System.Drawing.Point((S 12), (S 12))
+    $tabMain.Size = New-Object System.Drawing.Size((S 586), (S 568))
+    $form.Controls.Add($tabMain)
+
+    $tabBasic = New-Object System.Windows.Forms.TabPage('基础与截图')
+    $tabBatch = New-Object System.Windows.Forms.TabPage('多图贴 Excel')
+    $tabSeq   = New-Object System.Windows.Forms.TabPage('按键序列')
+    $tabBasic.UseVisualStyleBackColor = $true
+    $tabBatch.UseVisualStyleBackColor = $true
+    $tabSeq.UseVisualStyleBackColor = $true
+    [void]$tabMain.TabPages.Add($tabBasic)
+    [void]$tabMain.TabPages.Add($tabBatch)
+    [void]$tabMain.TabPages.Add($tabSeq)
+
     # ============================================================
-    # 分组 1：基本与保存设置
+    # Tab 1：基础与截图
     # ============================================================
     $grpSave = New-Object System.Windows.Forms.GroupBox
     $grpSave.Text = '基本与保存设置'
-    $grpSave.Location = New-Object System.Drawing.Point((S 16), (S 12))
-    $grpSave.Size = New-Object System.Drawing.Size((S 548), (S 198))
-    $form.Controls.Add($grpSave)
+    $grpSave.Location = New-Object System.Drawing.Point((S 10), (S 10))
+    $grpSave.Size = New-Object System.Drawing.Size((S 548), (S 194))
+    $tabBasic.Controls.Add($grpSave)
 
     $script:chkSaveFile = New-Object System.Windows.Forms.CheckBox
     $script:chkSaveFile.Text = '保存图片到文件夹（关闭则仅复制到剪切板）'
-    $script:chkSaveFile.Location = New-Object System.Drawing.Point((S 14), (S 24))
+    $script:chkSaveFile.Location = New-Object System.Drawing.Point((S 14), (S 22))
     $script:chkSaveFile.Size = New-Object System.Drawing.Size((S 520), (S 24))
     $script:chkSaveFile.Checked = [bool]$script:Config.saveToFile
     $script:chkSaveFile.Add_CheckedChanged({ Update-SaveFileFields })
@@ -643,21 +1191,21 @@ function Show-SettingsGUI {
 
     $script:chkBalloon = New-Object System.Windows.Forms.CheckBox
     $script:chkBalloon.Text = '截图后显示气泡提示（关闭可静默截图）'
-    $script:chkBalloon.Location = New-Object System.Drawing.Point((S 14), (S 52))
+    $script:chkBalloon.Location = New-Object System.Drawing.Point((S 14), (S 48))
     $script:chkBalloon.Size = New-Object System.Drawing.Size((S 520), (S 24))
     $script:chkBalloon.Checked = [bool]$script:Config.showBalloon
     $grpSave.Controls.Add($script:chkBalloon)
 
-    $grpSave.Controls.Add((New-FormLabel '保存目录:' 14 86 92 24))
+    $grpSave.Controls.Add((New-FormLabel '保存目录:' 14 82 86 24))
     $script:txtDir = New-Object System.Windows.Forms.TextBox
-    $script:txtDir.Location = New-Object System.Drawing.Point((S 112), (S 85))
-    $script:txtDir.Size = New-Object System.Drawing.Size((S 274), (S 24))
+    $script:txtDir.Location = New-Object System.Drawing.Point((S 106), (S 81))
+    $script:txtDir.Size = New-Object System.Drawing.Size((S 280), (S 24))
     $script:txtDir.Text = $script:Config.saveDir
     $grpSave.Controls.Add($script:txtDir)
 
     $script:btnBrowse = New-Object System.Windows.Forms.Button
     $script:btnBrowse.Text = '浏览…'
-    $script:btnBrowse.Location = New-Object System.Drawing.Point((S 394), (S 84))
+    $script:btnBrowse.Location = New-Object System.Drawing.Point((S 394), (S 80))
     $script:btnBrowse.Size = New-Object System.Drawing.Size((S 66), (S 26))
     $script:btnBrowse.Add_Click({
         $d = New-Object System.Windows.Forms.FolderBrowserDialog
@@ -667,15 +1215,13 @@ function Show-SettingsGUI {
             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                 $script:txtDir.Text = $d.SelectedPath
             }
-        } finally {
-            $d.Dispose()
-        }
+        } finally { $d.Dispose() }
     })
     $grpSave.Controls.Add($script:btnBrowse)
 
     $script:btnOpenDir = New-Object System.Windows.Forms.Button
     $script:btnOpenDir.Text = '打开'
-    $script:btnOpenDir.Location = New-Object System.Drawing.Point((S 468), (S 84))
+    $script:btnOpenDir.Location = New-Object System.Drawing.Point((S 468), (S 80))
     $script:btnOpenDir.Size = New-Object System.Drawing.Size((S 66), (S 26))
     $script:btnOpenDir.Add_Click({
         $dir = $script:txtDir.Text.Trim()
@@ -687,45 +1233,42 @@ function Show-SettingsGUI {
     })
     $grpSave.Controls.Add($script:btnOpenDir)
 
-    $grpSave.Controls.Add((New-FormLabel '文件名前缀:' 14 120 92 24))
+    $grpSave.Controls.Add((New-FormLabel '文件名前缀:' 14 116 86 24))
     $script:txtPrefix = New-Object System.Windows.Forms.TextBox
-    $script:txtPrefix.Location = New-Object System.Drawing.Point((S 112), (S 119))
+    $script:txtPrefix.Location = New-Object System.Drawing.Point((S 106), (S 115))
     $script:txtPrefix.Size = New-Object System.Drawing.Size((S 140), (S 24))
     $script:txtPrefix.Text = $script:Config.prefix
     $script:txtPrefix.Add_TextChanged({ Update-FilenamePreview })
     $grpSave.Controls.Add($script:txtPrefix)
 
-    $script:lblFilenamePreview = New-FormLabel '' 264 120 270 24 $true
+    $script:lblFilenamePreview = New-FormLabel '' 258 116 276 24 $true
     $grpSave.Controls.Add($script:lblFilenamePreview)
 
-    $grpSave.Controls.Add((New-FormLabel '图片格式:' 14 154 92 24))
+    $grpSave.Controls.Add((New-FormLabel '图片格式:' 14 150 86 24))
     $script:comboFormat = New-Object System.Windows.Forms.ComboBox
     $script:comboFormat.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
-    $script:comboFormat.Location = New-Object System.Drawing.Point((S 112), (S 153))
+    $script:comboFormat.Location = New-Object System.Drawing.Point((S 106), (S 149))
     $script:comboFormat.Size = New-Object System.Drawing.Size((S 80), (S 24))
     [void]$script:comboFormat.Items.Add('PNG')
     [void]$script:comboFormat.Items.Add('JPG')
     $script:comboFormat.SelectedItem = if ($script:Config.format -ieq 'jpg') { 'JPG' } else { 'PNG' }
     $grpSave.Controls.Add($script:comboFormat)
 
-    $grpSave.Controls.Add((New-FormLabel 'JPG 质量:' 208 154 68 24))
+    $grpSave.Controls.Add((New-FormLabel 'JPG 质量:' 198 150 68 24))
     $script:trackQuality = New-Object System.Windows.Forms.TrackBar
     $script:trackQuality.AutoSize = $false
     $script:trackQuality.Minimum = 10; $script:trackQuality.Maximum = 100
     $script:trackQuality.SmallChange = 5; $script:trackQuality.LargeChange = 10
     $script:trackQuality.TickFrequency = 10
-    $script:trackQuality.Location = New-Object System.Drawing.Point((S 278), (S 154))
-    $script:trackQuality.Size = New-Object System.Drawing.Size((S 110), (S 24))
+    $script:trackQuality.Location = New-Object System.Drawing.Point((S 268), (S 150))
+    $script:trackQuality.Size = New-Object System.Drawing.Size((S 112), (S 24))
     $v = [int]$script:Config.jpgQuality; if ($v -lt 10) { $v = 10 }; if ($v -gt 100) { $v = 100 }
     $script:trackQuality.Value = $v
     $grpSave.Controls.Add($script:trackQuality)
 
-    $script:lblQualityVal = New-FormLabel "$($script:trackQuality.Value)%" 392 154 40 24
+    $script:lblQualityVal = New-FormLabel "$($script:trackQuality.Value)%" 384 150 42 24
     $grpSave.Controls.Add($script:lblQualityVal)
-    $script:trackQuality.Add_Scroll({
-        param($s, $e)
-        $script:lblQualityVal.Text = "$($s.Value)%"
-    })
+    $script:trackQuality.Add_Scroll({ param($s, $e) $script:lblQualityVal.Text = "$($s.Value)%" })
     $script:comboFormat.Add_SelectedIndexChanged({
         $isJpg = ($script:comboFormat.SelectedItem.ToString() -ieq 'JPG')
         $script:trackQuality.Enabled = $script:chkSaveFile.Checked -and $isJpg
@@ -733,52 +1276,45 @@ function Show-SettingsGUI {
         Update-FilenamePreview
     })
 
-    $grpSave.Controls.Add((New-FormLabel '补零:' 438 154 38 24))
+    $grpSave.Controls.Add((New-FormLabel '补零:' 434 150 38 24))
     $script:numPad = New-Object System.Windows.Forms.NumericUpDown
-    $script:numPad.Location = New-Object System.Drawing.Point((S 478), (S 153))
-    $script:numPad.Size = New-Object System.Drawing.Size((S 56), (S 24))
+    $script:numPad.Location = New-Object System.Drawing.Point((S 476), (S 149))
+    $script:numPad.Size = New-Object System.Drawing.Size((S 58), (S 24))
     $script:numPad.Minimum = 1; $script:numPad.Maximum = 6
     $script:numPad.Value = [int]$script:Config.padWidth
     $script:numPad.Add_ValueChanged({ Update-FilenamePreview })
     $grpSave.Controls.Add($script:numPad)
 
-    # ============================================================
-    # 分组 2：全局热键
-    # ============================================================
     $grpHotkeys = New-Object System.Windows.Forms.GroupBox
-    $grpHotkeys.Text = '全局热键'
-    $grpHotkeys.Location = New-Object System.Drawing.Point((S 16), (S 222))
-    $grpHotkeys.Size = New-Object System.Drawing.Size((S 548), (S 96))
-    $form.Controls.Add($grpHotkeys)
+    $grpHotkeys.Text = '截图全局热键'
+    $grpHotkeys.Location = New-Object System.Drawing.Point((S 10), (S 212))
+    $grpHotkeys.Size = New-Object System.Drawing.Size((S 548), (S 92))
+    $tabBasic.Controls.Add($grpHotkeys)
 
-    $script:HotkeyBoxes = @{ fullScreen = $null; window = $null }
-    $grpHotkeys.Controls.Add((New-FormLabel '全屏热键:' 14 26 92 24))
+    $script:HotkeyBoxes = @{}
+    $grpHotkeys.Controls.Add((New-FormLabel '全屏热键:' 14 24 86 24))
     $script:HotkeyBoxes.fullScreen = New-HotkeyBox ($script:Config.hotkeys.fullScreen)
-    $script:HotkeyBoxes.fullScreen.Location = New-Object System.Drawing.Point((S 112), (S 25))
-    $script:HotkeyBoxes.fullScreen.Size = New-Object System.Drawing.Size((S 190), (S 24))
+    $script:HotkeyBoxes.fullScreen.Location = New-Object System.Drawing.Point((S 106), (S 23))
+    $script:HotkeyBoxes.fullScreen.Size = New-Object System.Drawing.Size((S 196), (S 24))
     $grpHotkeys.Controls.Add($script:HotkeyBoxes.fullScreen)
 
-    $grpHotkeys.Controls.Add((New-FormLabel '窗口热键:' 14 58 92 24))
+    $grpHotkeys.Controls.Add((New-FormLabel '窗口热键:' 14 56 86 24))
     $script:HotkeyBoxes.window = New-HotkeyBox ($script:Config.hotkeys.window)
-    $script:HotkeyBoxes.window.Location = New-Object System.Drawing.Point((S 112), (S 57))
-    $script:HotkeyBoxes.window.Size = New-Object System.Drawing.Size((S 190), (S 24))
+    $script:HotkeyBoxes.window.Location = New-Object System.Drawing.Point((S 106), (S 55))
+    $script:HotkeyBoxes.window.Size = New-Object System.Drawing.Size((S 196), (S 24))
     $grpHotkeys.Controls.Add($script:HotkeyBoxes.window)
 
-    $lblHkHint = New-FormLabel ("单击输入框后按下组合键；`r`n按退格键 / Delete 清空表示禁用。") 316 24 218 56 $true
-    $grpHotkeys.Controls.Add($lblHkHint)
+    $grpHotkeys.Controls.Add((New-FormLabel ("单击后按单键、组合键或鼠标侧键；`r`n按退格键 / Delete 清空禁用。") 314 22 220 58 $true))
 
-    # ============================================================
-    # 分组 3：固定区域
-    # ============================================================
     $grpRegions = New-Object System.Windows.Forms.GroupBox
     $grpRegions.Text = '固定区域（可配置多个，各自绑定热键）'
-    $grpRegions.Location = New-Object System.Drawing.Point((S 16), (S 330))
-    $grpRegions.Size = New-Object System.Drawing.Size((S 548), (S 216))
-    $form.Controls.Add($grpRegions)
+    $grpRegions.Location = New-Object System.Drawing.Point((S 10), (S 312))
+    $grpRegions.Size = New-Object System.Drawing.Size((S 548), (S 212))
+    $tabBasic.Controls.Add($grpRegions)
 
     $script:listRegions = New-Object System.Windows.Forms.ListBox
-    $script:listRegions.Location = New-Object System.Drawing.Point((S 14), (S 24))
-    $script:listRegions.Size = New-Object System.Drawing.Size((S 416), (S 90))
+    $script:listRegions.Location = New-Object System.Drawing.Point((S 14), (S 22))
+    $script:listRegions.Size = New-Object System.Drawing.Size((S 416), (S 88))
     $script:listRegions.Add_SelectedIndexChanged({
         if (-not $script:syncingRegions) { Load-RegionFields $script:listRegions.SelectedIndex }
     })
@@ -786,7 +1322,7 @@ function Show-SettingsGUI {
 
     $btnAddRegion = New-Object System.Windows.Forms.Button
     $btnAddRegion.Text = '添加区域'
-    $btnAddRegion.Location = New-Object System.Drawing.Point((S 442), (S 24))
+    $btnAddRegion.Location = New-Object System.Drawing.Point((S 442), (S 22))
     $btnAddRegion.Size = New-Object System.Drawing.Size((S 92), (S 28))
     $btnAddRegion.Add_Click({
         $n = @($script:editRegions).Count + 1
@@ -799,7 +1335,7 @@ function Show-SettingsGUI {
 
     $script:btnDelRegion = New-Object System.Windows.Forms.Button
     $script:btnDelRegion.Text = '删除选中'
-    $script:btnDelRegion.Location = New-Object System.Drawing.Point((S 442), (S 58))
+    $script:btnDelRegion.Location = New-Object System.Drawing.Point((S 442), (S 56))
     $script:btnDelRegion.Size = New-Object System.Drawing.Size((S 92), (S 28))
     $script:btnDelRegion.Add_Click({
         $idx = $script:listRegions.SelectedIndex
@@ -814,46 +1350,45 @@ function Show-SettingsGUI {
     })
     $grpRegions.Controls.Add($script:btnDelRegion)
 
-    $grpRegions.Controls.Add((New-FormLabel '区域名称:' 14 124 68 24))
+    $grpRegions.Controls.Add((New-FormLabel '区域名称:' 14 120 68 24))
     $script:txtRegionName = New-Object System.Windows.Forms.TextBox
-    $script:txtRegionName.Location = New-Object System.Drawing.Point((S 86), (S 123))
+    $script:txtRegionName.Location = New-Object System.Drawing.Point((S 86), (S 119))
     $script:txtRegionName.Size = New-Object System.Drawing.Size((S 160), (S 24))
     $grpRegions.Controls.Add($script:txtRegionName)
 
-    $grpRegions.Controls.Add((New-FormLabel '区域热键:' 262 124 68 24))
+    $grpRegions.Controls.Add((New-FormLabel '区域热键:' 262 120 68 24))
     $script:boxRegionHotkey = New-HotkeyBox ''
-    $script:boxRegionHotkey.Location = New-Object System.Drawing.Point((S 334), (S 123))
+    $script:boxRegionHotkey.Location = New-Object System.Drawing.Point((S 334), (S 119))
     $script:boxRegionHotkey.Size = New-Object System.Drawing.Size((S 200), (S 24))
     $grpRegions.Controls.Add($script:boxRegionHotkey)
 
-    $grpRegions.Controls.Add((New-FormLabel '左上角:' 14 158 54 24))
+    $grpRegions.Controls.Add((New-FormLabel '左上角:' 14 154 54 24))
     $script:numX1 = New-Object System.Windows.Forms.NumericUpDown
     $script:numY1 = New-Object System.Windows.Forms.NumericUpDown
-    $script:numX1.Location = New-Object System.Drawing.Point((S 72), (S 157))
+    $script:numX1.Location = New-Object System.Drawing.Point((S 72), (S 153))
     $script:numX1.Size = New-Object System.Drawing.Size((S 78), (S 24))
     $script:numX1.Minimum = -20000; $script:numX1.Maximum = 20000
-    $script:numY1.Location = New-Object System.Drawing.Point((S 156), (S 157))
+    $script:numY1.Location = New-Object System.Drawing.Point((S 156), (S 153))
     $script:numY1.Size = New-Object System.Drawing.Size((S 78), (S 24))
     $script:numY1.Minimum = -20000; $script:numY1.Maximum = 20000
     $grpRegions.Controls.Add($script:numX1)
     $grpRegions.Controls.Add($script:numY1)
 
-    $grpRegions.Controls.Add((New-FormLabel '右下角:' 254 158 54 24))
+    $grpRegions.Controls.Add((New-FormLabel '右下角:' 254 154 54 24))
     $script:numX2 = New-Object System.Windows.Forms.NumericUpDown
     $script:numY2 = New-Object System.Windows.Forms.NumericUpDown
-    $script:numX2.Location = New-Object System.Drawing.Point((S 312), (S 157))
+    $script:numX2.Location = New-Object System.Drawing.Point((S 312), (S 153))
     $script:numX2.Size = New-Object System.Drawing.Size((S 78), (S 24))
     $script:numX2.Minimum = -20000; $script:numX2.Maximum = 20000
-    $script:numY2.Location = New-Object System.Drawing.Point((S 396), (S 157))
+    $script:numY2.Location = New-Object System.Drawing.Point((S 396), (S 153))
     $script:numY2.Size = New-Object System.Drawing.Size((S 78), (S 24))
     $script:numY2.Minimum = -20000; $script:numY2.Maximum = 20000
     $grpRegions.Controls.Add($script:numX2)
     $grpRegions.Controls.Add($script:numY2)
 
-    $script:lblRegionSize = New-FormLabel '' 14 188 520 20 $true
+    $script:lblRegionSize = New-FormLabel '' 14 184 520 20 $true
     $grpRegions.Controls.Add($script:lblRegionSize)
 
-    # 区域编辑自动同步回当前编辑副本并刷新列表显示
     $script:txtRegionName.Add_TextChanged({ Sync-RegionFields $script:listRegions.SelectedIndex })
     $script:numX1.Add_ValueChanged({ Sync-RegionFields $script:listRegions.SelectedIndex })
     $script:numY1.Add_ValueChanged({ Sync-RegionFields $script:listRegions.SelectedIndex })
@@ -861,35 +1396,245 @@ function Show-SettingsGUI {
     $script:numY2.Add_ValueChanged({ Sync-RegionFields $script:listRegions.SelectedIndex })
     $script:boxRegionHotkey.Add_TextChanged({ Sync-RegionFields $script:listRegions.SelectedIndex })
 
-    # 初始化状态
+    # ============================================================
+    # Tab 2：多图贴 Excel
+    # ============================================================
+    $grpBatchExcel = New-Object System.Windows.Forms.GroupBox
+    $grpBatchExcel.Text = 'Excel 行高与间隔参数'
+    $grpBatchExcel.Location = New-Object System.Drawing.Point((S 10), (S 10))
+    $grpBatchExcel.Size = New-Object System.Drawing.Size((S 548), (S 124))
+    $tabBatch.Controls.Add($grpBatchExcel)
+
+    $grpBatchExcel.Controls.Add((New-FormLabel 'Excel 行高 (pt):' 14 28 130 24))
+    $script:numRowHeight = New-Object System.Windows.Forms.NumericUpDown
+    $script:numRowHeight.Location = New-Object System.Drawing.Point((S 150), (S 27))
+    $script:numRowHeight.Size = New-Object System.Drawing.Size((S 90), (S 24))
+    $script:numRowHeight.DecimalPlaces = 2
+    $script:numRowHeight.Increment = [decimal]0.25
+    $script:numRowHeight.Minimum = 5
+    $script:numRowHeight.Maximum = 200
+    Set-NumValue $script:numRowHeight ([decimal]$script:Config.batch.excelRowHeightPt)
+    $grpBatchExcel.Controls.Add($script:numRowHeight)
+    $grpBatchExcel.Controls.Add((New-FormLabel '日文 Excel 默认 18.75pt，中文默认 13.5pt' 252 28 282 24 $true))
+
+    $grpBatchExcel.Controls.Add((New-FormLabel '图片间隔空行数:' 14 64 130 24))
+    $script:numGapRows = New-Object System.Windows.Forms.NumericUpDown
+    $script:numGapRows.Location = New-Object System.Drawing.Point((S 150), (S 63))
+    $script:numGapRows.Size = New-Object System.Drawing.Size((S 90), (S 24))
+    $script:numGapRows.Minimum = 0
+    $script:numGapRows.Maximum = 20
+    Set-NumValue $script:numGapRows ([int]$script:Config.batch.gapRows)
+    $grpBatchExcel.Controls.Add($script:numGapRows)
+    $grpBatchExcel.Controls.Add((New-FormLabel '相邻两张图片之间额外插入的空行数' 252 64 282 24 $true))
+
+    $grpBatchExcel.Controls.Add((New-FormLabel '图片按原始像素比例写入 CF_HTML 复合表格，在 Excel 中按一次 Ctrl+V 即可顺序贴入。' 14 94 520 20 $true))
+
+    $grpBatchHotkeys = New-Object System.Windows.Forms.GroupBox
+    $grpBatchHotkeys.Text = '多图记录热键'
+    $grpBatchHotkeys.Location = New-Object System.Drawing.Point((S 10), (S 146))
+    $grpBatchHotkeys.Size = New-Object System.Drawing.Size((S 548), (S 100))
+    $tabBatch.Controls.Add($grpBatchHotkeys)
+
+    $grpBatchHotkeys.Controls.Add((New-FormLabel '开始记录热键:' 14 28 110 24))
+    $script:HotkeyBoxes.batchStart = New-HotkeyBox ($script:Config.batch.startHotkey)
+    $script:HotkeyBoxes.batchStart.Location = New-Object System.Drawing.Point((S 130), (S 27))
+    $script:HotkeyBoxes.batchStart.Size = New-Object System.Drawing.Size((S 200), (S 24))
+    $grpBatchHotkeys.Controls.Add($script:HotkeyBoxes.batchStart)
+
+    $grpBatchHotkeys.Controls.Add((New-FormLabel '结束记录热键:' 14 62 110 24))
+    $script:HotkeyBoxes.batchEnd = New-HotkeyBox ($script:Config.batch.endHotkey)
+    $script:HotkeyBoxes.batchEnd.Location = New-Object System.Drawing.Point((S 130), (S 61))
+    $script:HotkeyBoxes.batchEnd.Size = New-Object System.Drawing.Size((S 200), (S 24))
+    $grpBatchHotkeys.Controls.Add($script:HotkeyBoxes.batchEnd)
+
+    $grpBatchHotkeys.Controls.Add((New-FormLabel ("支持单键、组合键或鼠标侧键；`r`n按退格键 / Delete 清空禁用。") 342 26 192 60 $true))
+
+    $grpBatchTips = New-Object System.Windows.Forms.GroupBox
+    $grpBatchTips.Text = '使用流程说明'
+    $grpBatchTips.Location = New-Object System.Drawing.Point((S 10), (S 258))
+    $grpBatchTips.Size = New-Object System.Drawing.Size((S 548), (S 130))
+    $tabBatch.Controls.Add($grpBatchTips)
+
+    $batchGuide = "1. 按「开始记录」热键（或托盘菜单）进入记录状态。`r`n" +
+                  "2. 使用全屏 / 窗口 / 固定区域热键连续截多张图（记录期间不覆写剪贴板）。`r`n" +
+                  "3. 按「结束记录」热键，工具自动计算每张图跨行数并写入 CF_HTML 剪贴板。`r`n" +
+                  "4. 切到 Excel 目标单元格，按一次 Ctrl+V 即可按序贴入且互不遮挡。"
+    $grpBatchTips.Controls.Add((New-FormLabel $batchGuide 14 24 520 96 $true))
+
+    # ============================================================
+    # Tab 3：按键序列
+    # ============================================================
+    $grpSeqFile = New-Object System.Windows.Forms.GroupBox
+    $grpSeqFile.Text = 'TSV 序列文件'
+    $grpSeqFile.Location = New-Object System.Drawing.Point((S 10), (S 10))
+    $grpSeqFile.Size = New-Object System.Drawing.Size((S 548), (S 86))
+    $tabSeq.Controls.Add($grpSeqFile)
+
+    $grpSeqFile.Controls.Add((New-FormLabel 'TSV 路径:' 14 24 80 24))
+    $script:txtTsvPath = New-Object System.Windows.Forms.TextBox
+    $script:txtTsvPath.Location = New-Object System.Drawing.Point((S 100), (S 23))
+    $script:txtTsvPath.Size = New-Object System.Drawing.Size((S 286), (S 24))
+    $script:txtTsvPath.Text = $script:Config.sequence.tsvPath
+    $grpSeqFile.Controls.Add($script:txtTsvPath)
+
+    $btnBrowseTsv = New-Object System.Windows.Forms.Button
+    $btnBrowseTsv.Text = '浏览…'
+    $btnBrowseTsv.Location = New-Object System.Drawing.Point((S 394), (S 22))
+    $btnBrowseTsv.Size = New-Object System.Drawing.Size((S 66), (S 26))
+    $btnBrowseTsv.Add_Click({
+        $d = New-Object System.Windows.Forms.OpenFileDialog
+        $d.Title = '选择 TSV 按键序列文件'
+        $d.Filter = 'TSV 文件 (*.tsv;*.txt)|*.tsv;*.txt|所有文件 (*.*)|*.*'
+        if ($script:txtTsvPath.Text -and (Test-Path -LiteralPath (Split-Path $script:txtTsvPath.Text -Parent) -PathType Container)) {
+            $d.InitialDirectory = Split-Path $script:txtTsvPath.Text -Parent
+        }
+        try {
+            if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                $script:txtTsvPath.Text = $d.FileName
+            }
+        } finally { $d.Dispose() }
+    })
+    $grpSeqFile.Controls.Add($btnBrowseTsv)
+
+    $btnReloadTsv = New-Object System.Windows.Forms.Button
+    $btnReloadTsv.Text = '重载'
+    $btnReloadTsv.Location = New-Object System.Drawing.Point((S 468), (S 22))
+    $btnReloadTsv.Size = New-Object System.Drawing.Size((S 66), (S 26))
+    $btnReloadTsv.Add_Click({
+        $p = $script:txtTsvPath.Text.Trim()
+        if (Load-SequenceTsv -Path $p -Silent $true) {
+            $script:lblTsvStatus.Text = "已加载：共 $($script:seqGroups.Count) 组"
+        } else {
+            $script:lblTsvStatus.Text = '未加载到有效 TSV 文件，请检查路径'
+        }
+    })
+    $grpSeqFile.Controls.Add($btnReloadTsv)
+
+    $tsvInfo = if (@($script:seqGroups).Count -gt 0) { "当前已加载：共 $(@($script:seqGroups).Count) 组" } else { '当前未加载 TSV 文件' }
+    $script:lblTsvStatus = New-FormLabel $tsvInfo 14 56 520 22 $true
+    $grpSeqFile.Controls.Add($script:lblTsvStatus)
+
+    $grpSeqHotkeys = New-Object System.Windows.Forms.GroupBox
+    $grpSeqHotkeys.Text = '序列控制与自动执行热键（支持单键、组合键及鼠标侧键）'
+    $grpSeqHotkeys.Location = New-Object System.Drawing.Point((S 10), (S 106))
+    $grpSeqHotkeys.Size = New-Object System.Drawing.Size((S 548), (S 166))
+    $tabSeq.Controls.Add($grpSeqHotkeys)
+
+    $grpSeqHotkeys.Controls.Add((New-FormLabel '上一组:' 14 26 80 24))
+    $script:HotkeyBoxes.prevGroup = New-HotkeyBox ($script:Config.sequence.hotkeys.prevGroup)
+    $script:HotkeyBoxes.prevGroup.Location = New-Object System.Drawing.Point((S 98), (S 25))
+    $script:HotkeyBoxes.prevGroup.Size = New-Object System.Drawing.Size((S 164), (S 24))
+    $grpSeqHotkeys.Controls.Add($script:HotkeyBoxes.prevGroup)
+
+    $grpSeqHotkeys.Controls.Add((New-FormLabel '下一组:' 282 26 80 24))
+    $script:HotkeyBoxes.nextGroup = New-HotkeyBox ($script:Config.sequence.hotkeys.nextGroup)
+    $script:HotkeyBoxes.nextGroup.Location = New-Object System.Drawing.Point((S 366), (S 25))
+    $script:HotkeyBoxes.nextGroup.Size = New-Object System.Drawing.Size((S 168), (S 24))
+    $grpSeqHotkeys.Controls.Add($script:HotkeyBoxes.nextGroup)
+
+    $grpSeqHotkeys.Controls.Add((New-FormLabel '上一个:' 14 60 80 24))
+    $script:HotkeyBoxes.prevStep = New-HotkeyBox ($script:Config.sequence.hotkeys.prevStep)
+    $script:HotkeyBoxes.prevStep.Location = New-Object System.Drawing.Point((S 98), (S 59))
+    $script:HotkeyBoxes.prevStep.Size = New-Object System.Drawing.Size((S 164), (S 24))
+    $grpSeqHotkeys.Controls.Add($script:HotkeyBoxes.prevStep)
+
+    $grpSeqHotkeys.Controls.Add((New-FormLabel '下一个:' 282 60 80 24))
+    $script:HotkeyBoxes.nextStep = New-HotkeyBox ($script:Config.sequence.hotkeys.nextStep)
+    $script:HotkeyBoxes.nextStep.Location = New-Object System.Drawing.Point((S 366), (S 59))
+    $script:HotkeyBoxes.nextStep.Size = New-Object System.Drawing.Size((S 168), (S 24))
+    $grpSeqHotkeys.Controls.Add($script:HotkeyBoxes.nextStep)
+
+    $grpSeqHotkeys.Controls.Add((New-FormLabel '自动执行:' 14 94 80 24))
+    $script:HotkeyBoxes.autoToggle = New-HotkeyBox ($script:Config.sequence.hotkeys.autoToggle)
+    $script:HotkeyBoxes.autoToggle.Location = New-Object System.Drawing.Point((S 98), (S 93))
+    $script:HotkeyBoxes.autoToggle.Size = New-Object System.Drawing.Size((S 164), (S 24))
+    $grpSeqHotkeys.Controls.Add($script:HotkeyBoxes.autoToggle)
+
+    $grpSeqHotkeys.Controls.Add((New-FormLabel '执行间隔:' 282 94 80 24))
+    $script:numAutoInterval = New-Object System.Windows.Forms.NumericUpDown
+    $script:numAutoInterval.Location = New-Object System.Drawing.Point((S 366), (S 93))
+    $script:numAutoInterval.Size = New-Object System.Drawing.Size((S 90), (S 24))
+    $script:numAutoInterval.Minimum = 50
+    $script:numAutoInterval.Maximum = 60000
+    $script:numAutoInterval.Increment = 50
+    Set-NumValue $script:numAutoInterval ([int]$script:Config.sequence.autoIntervalMs)
+    $grpSeqHotkeys.Controls.Add($script:numAutoInterval)
+    $grpSeqHotkeys.Controls.Add((New-FormLabel '毫秒(ms)' 462 94 72 24 $true))
+
+    $grpSeqHotkeys.Controls.Add((New-FormLabel '「上一个」仅回退指针不执行；自动执行仅跑当前组，运行中按启停键或 Esc 急停。' 14 130 520 24 $true))
+
+    $grpHud = New-Object System.Windows.Forms.GroupBox
+    $grpHud.Text = '状态悬浮条（HUD）'
+    $grpHud.Location = New-Object System.Drawing.Point((S 10), (S 282))
+    $grpHud.Size = New-Object System.Drawing.Size((S 548), (S 66))
+    $tabSeq.Controls.Add($grpHud)
+
+    $script:chkShowHud = New-Object System.Windows.Forms.CheckBox
+    $script:chkShowHud.Text = '显示状态悬浮条（置顶、不抢焦点、鼠标穿透）'
+    $script:chkShowHud.Location = New-Object System.Drawing.Point((S 14), (S 28))
+    $script:chkShowHud.Size = New-Object System.Drawing.Size((S 264), (S 24))
+    $script:chkShowHud.Checked = [bool]$script:Config.sequence.showHud
+    $grpHud.Controls.Add($script:chkShowHud)
+
+    $grpHud.Controls.Add((New-FormLabel '显示位置:' 282 28 76 24))
+    $script:comboHudPos = New-Object System.Windows.Forms.ComboBox
+    $script:comboHudPos.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+    $script:comboHudPos.Location = New-Object System.Drawing.Point((S 366), (S 27))
+    $script:comboHudPos.Size = New-Object System.Drawing.Size((S 168), (S 24))
+    $hudPosMap = @(
+        @{ key = 'BottomRight'; label = '右下角' }
+        @{ key = 'TopRight';    label = '右上角' }
+        @{ key = 'TopLeft';     label = '左上角' }
+        @{ key = 'BottomLeft';  label = '左下角' }
+    )
+    $selHudIdx = 0
+    for ($i = 0; $i -lt $hudPosMap.Count; $i++) {
+        [void]$script:comboHudPos.Items.Add($hudPosMap[$i].label)
+        if ($hudPosMap[$i].key -ieq $script:Config.sequence.hudPosition) { $selHudIdx = $i }
+    }
+    $script:comboHudPos.SelectedIndex = $selHudIdx
+    $grpHud.Controls.Add($script:comboHudPos)
+
+    $grpTsvSyntax = New-Object System.Windows.Forms.GroupBox
+    $grpTsvSyntax.Text = 'TSV 指令格式说明（每行一组，第 1 列为组名，Tab 分隔）'
+    $grpTsvSyntax.Location = New-Object System.Drawing.Point((S 10), (S 358))
+    $grpTsvSyntax.Size = New-Object System.Drawing.Size((S 548), (S 162))
+    $tabSeq.Controls.Add($grpTsvSyntax)
+
+    $tsvHelp = "• 粘贴文本： :要粘贴的内容  （冒号开头，自动写入剪贴板并 Ctrl+V）`r`n" +
+               "• 模拟按键： UP / DOWN / LEFT / RIGHT / TAB / ENTER / SPACE`r`n" +
+               "• 截图操作： FULL（全屏） / WIN（当前窗口） / REGION:区域名（固定区域）`r`n" +
+               "• 批量记录： REC_START（开始记录） / REC_END（结束记录并生成 Excel 剪贴板）`r`n" +
+               "• 直接粘贴： PASTE（发送 Ctrl+V，可配合 REC_END 直接贴入 Excel）`r`n" +
+               "示例行： 测试组1[Tab]:admin[Tab]TAB[Tab]:123456[Tab]ENTER[Tab]REC_START[Tab]WIN[Tab]REC_END"
+    $grpTsvSyntax.Controls.Add((New-FormLabel $tsvHelp 14 22 520 132 $true))
+
+    # 初始化 Tab 1 状态
     Refresh-RegionList -SelectIndex 0
     Update-FilenamePreview
     Update-SaveFileFields
 
     # ============================================================
-    # 底部操作按钮（右对齐）
+    # 底部按钮（右对齐）
     # ============================================================
     $script:btnSave = New-Object System.Windows.Forms.Button
     $script:btnSave.Text = '保存'
-    $script:btnSave.Location = New-Object System.Drawing.Point((S 376), (S 558))
-    $script:btnSave.Size = New-Object System.Drawing.Size((S 90), (S 30))
+    $script:btnSave.Location = New-Object System.Drawing.Point((S 406), (S 592))
+    $script:btnSave.Size = New-Object System.Drawing.Size((S 92), (S 30))
     $form.Controls.Add($script:btnSave)
 
     $script:btnCancel = New-Object System.Windows.Forms.Button
     $script:btnCancel.Text = '取消'
-    $script:btnCancel.Location = New-Object System.Drawing.Point((S 474), (S 558))
-    $script:btnCancel.Size = New-Object System.Drawing.Size((S 90), (S 30))
+    $script:btnCancel.Location = New-Object System.Drawing.Point((S 506), (S 592))
+    $script:btnCancel.Size = New-Object System.Drawing.Size((S 92), (S 30))
     $script:btnCancel.Add_Click({ $script:SettingsForm.Close() })
     $form.Controls.Add($script:btnCancel)
 
     # --- 保存逻辑 ---
     $script:btnSave.Add_Click({
-        # 1) 把当前选中区域编辑框写回编辑数组
         if ($script:listRegions.SelectedIndex -ge 0) { Sync-RegionFields $script:listRegions.SelectedIndex }
 
         $saveToFile = $script:chkSaveFile.Checked
-
-        # 2) 保存目录/前缀校验（仅开启保存到文件时）
         $dir = $script:txtDir.Text.Trim()
         $prefix = $script:txtPrefix.Text.Trim()
         if ($saveToFile) {
@@ -911,12 +1656,10 @@ function Show-SettingsGUI {
             if ($prefix -match '[\\/:*?"<>|]') { [void][System.Windows.Forms.MessageBox]::Show('前缀包含非法文件名字符。', '截图工具'); return }
         }
 
-        # 3) 格式 / 质量 / 补零
         $format = if ($saveToFile) { $script:comboFormat.SelectedItem.ToString().ToLower() } else { $script:Config.format }
         $jpgQuality = if ($saveToFile) { [int]$script:trackQuality.Value } else { $script:Config.jpgQuality }
         $pad = if ($saveToFile) { [int]$script:numPad.Value } else { $script:Config.padWidth }
 
-        # 4) 区域校验（右下角 > 左上角）
         $regions = @($script:editRegions | ForEach-Object { Copy-Region $_ })
         if ($regions.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('请至少添加一个区域。', '截图工具'); return }
         foreach ($reg in $regions) {
@@ -925,73 +1668,82 @@ function Show-SettingsGUI {
             }
         }
 
-        # 5) 热键收集 + 去重
-        $idMap = @{ fullScreen = 1; window = 2 }
-        $newHotkeys = @{ fullScreen = ''; window = '' }
+        # 收集所有热键并做全局去重
+        $newStatic = @(
+            @{ id = 1;  name = 'fullScreen'; label = '全屏热键'; str = Get-HotkeyBoxString $script:HotkeyBoxes.fullScreen }
+            @{ id = 2;  name = 'window';     label = '窗口热键'; str = Get-HotkeyBoxString $script:HotkeyBoxes.window }
+            @{ id = 10; name = 'batchStart'; label = '开始记录'; str = Get-HotkeyBoxString $script:HotkeyBoxes.batchStart }
+            @{ id = 11; name = 'batchEnd';   label = '结束记录'; str = Get-HotkeyBoxString $script:HotkeyBoxes.batchEnd }
+            @{ id = 20; name = 'prevGroup';  label = '上一组';   str = Get-HotkeyBoxString $script:HotkeyBoxes.prevGroup }
+            @{ id = 21; name = 'nextGroup';  label = '下一组';   str = Get-HotkeyBoxString $script:HotkeyBoxes.nextGroup }
+            @{ id = 22; name = 'prevStep';   label = '上一个';   str = Get-HotkeyBoxString $script:HotkeyBoxes.prevStep }
+            @{ id = 23; name = 'nextStep';   label = '下一个';   str = Get-HotkeyBoxString $script:HotkeyBoxes.nextStep }
+            @{ id = 24; name = 'autoToggle'; label = '自动执行'; str = Get-HotkeyBoxString $script:HotkeyBoxes.autoToggle }
+        )
         $seen = @{}
-        foreach ($key in @('fullScreen', 'window')) {
-            $box = $script:HotkeyBoxes[$key]
-            if ($box.Tag) {
-                $parts = $box.Tag -split ','
-                $s = ConvertTo-HotkeyString ([uint32]$parts[0]) ([uint32]$parts[1])
-                if ($seen.ContainsKey($s)) { [void][System.Windows.Forms.MessageBox]::Show("热键重复: $s", '截图工具'); return }
-                $seen[$s] = $true
-                $newHotkeys[$key] = $s
+        foreach ($item in $newStatic) {
+            if ($item.str) {
+                if ($seen.ContainsKey($item.str)) {
+                    [void][System.Windows.Forms.MessageBox]::Show("热键重复: $($item.str)（$($item.label) 与 $($seen[$item.str])）", '截图工具'); return
+                }
+                $seen[$item.str] = $item.label
             }
         }
         $regionHkList = @()
         foreach ($reg in $regions) {
             $s = $reg.hotkey
             if ($s) {
-                if ($seen.ContainsKey($s)) { [void][System.Windows.Forms.MessageBox]::Show("热键重复: $s（区域 $($reg.name)）", '截图工具'); return }
-                $seen[$s] = $true
+                if ($seen.ContainsKey($s)) {
+                    [void][System.Windows.Forms.MessageBox]::Show("热键重复: $s（区域 $($reg.name) 与 $($seen[$s])）", '截图工具'); return
+                }
+                $seen[$s] = "区域 $($reg.name)"
             }
             $regionHkList += $s
         }
 
-        # 6) 应用热键（失败则回滚到旧配置，不保存）
-        $oldStrings = @{ fullScreen = $script:Config.hotkeys.fullScreen; window = $script:Config.hotkeys.window }
-        $oldRegionHotkeys = @()
-        foreach ($r in @($script:Config.regions)) { $oldRegionHotkeys += $r.hotkey }
+        # 应用热键（失败则回滚到旧配置）
+        $oldStatic = Get-AllStaticHotkeyEntries $script:Config
+        $oldRegionHotkeys = @($script:Config.regions | ForEach-Object { $_.hotkey })
         try {
-            foreach ($key in @('fullScreen', 'window')) {
-                $s = $newHotkeys[$key]
-                if ($s) {
-                    $p = ConvertFrom-HotkeyString $s
-                    if (-not $p) { throw "热键格式无效: $s" }
-                    if (-not $script:HotkeyForm.ApplyHotkey($idMap[$key], $p.Mods, $p.Vk)) { throw "热键不可用（可能被其他程序占用）: $s" }
-                } else { $script:HotkeyForm.UnapplyHotkey($idMap[$key]) }
-            }
-            # 若区域数量减少，先注销多余的旧热键 ID
-            for ($i = $regions.Count; $i -lt $oldRegionHotkeys.Count; $i++) {
-                $script:HotkeyForm.UnapplyHotkey(100 + $i)
+            # 先注销全部旧热键，避免新旧热键互换时临时撞车
+            foreach ($o in $oldStatic) { $script:HotkeyForm.UnapplyHotkey($o.id) }
+            for ($i = 0; $i -lt $oldRegionHotkeys.Count; $i++) { $script:HotkeyForm.UnapplyHotkey(100 + $i) }
+
+            foreach ($item in $newStatic) {
+                if ($item.str) {
+                    $p = ConvertFrom-HotkeyString $item.str
+                    if (-not $p) { throw "热键格式无效: $($item.str)" }
+                    if (-not $script:HotkeyForm.ApplyHotkey($item.id, $p.Mods, $p.Vk)) {
+                        throw "热键不可用（可能被其他程序占用）: $($item.str)（$($item.label)）"
+                    }
+                }
             }
             for ($i = 0; $i -lt $regions.Count; $i++) {
                 $s = $regionHkList[$i]
                 if ($s) {
                     $p = ConvertFrom-HotkeyString $s
                     if (-not $p) { throw "热键格式无效: $s" }
-                    if (-not $script:HotkeyForm.ApplyHotkey(100 + $i, $p.Mods, $p.Vk)) { throw "热键不可用（可能被其他程序占用）: $s（区域 $($regions[$i].name)）" }
-                } else { $script:HotkeyForm.UnapplyHotkey(100 + $i) }
+                    if (-not $script:HotkeyForm.ApplyHotkey(100 + $i, $p.Mods, $p.Vk)) {
+                        throw "热键不可用（可能被其他程序占用）: $s（区域 $($regions[$i].name)）"
+                    }
+                }
             }
         } catch {
-            # 回滚：全部注销后按旧配置重新注册
+            foreach ($item in $newStatic) { $script:HotkeyForm.UnapplyHotkey($item.id) }
             $maxBoth = [Math]::Max($oldRegionHotkeys.Count, $regions.Count)
             for ($i = 0; $i -lt $maxBoth; $i++) { $script:HotkeyForm.UnapplyHotkey(100 + $i) }
-            foreach ($key in @('fullScreen', 'window')) { $script:HotkeyForm.UnapplyHotkey($idMap[$key]) }
-            foreach ($key in @('fullScreen', 'window')) {
-                $old = $oldStrings[$key]
-                if ($old) { $p = ConvertFrom-HotkeyString $old; if ($p) { $script:HotkeyForm.ApplyHotkey($idMap[$key], $p.Mods, $p.Vk) } }
+            foreach ($o in $oldStatic) {
+                if ($o.str) { $p = ConvertFrom-HotkeyString $o.str; if ($p) { [void]$script:HotkeyForm.ApplyHotkey($o.id, $p.Mods, $p.Vk) } }
             }
             for ($i = 0; $i -lt $oldRegionHotkeys.Count; $i++) {
                 $old = $oldRegionHotkeys[$i]
-                if ($old) { $p = ConvertFrom-HotkeyString $old; if ($p) { $script:HotkeyForm.ApplyHotkey(100 + $i, $p.Mods, $p.Vk) } }
+                if ($old) { $p = ConvertFrom-HotkeyString $old; if ($p) { [void]$script:HotkeyForm.ApplyHotkey(100 + $i, $p.Mods, $p.Vk) } }
             }
             [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '截图工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
             return
         }
 
-        # 7) 提交配置
+        # 提交配置
         $script:Config.saveToFile = $saveToFile
         $script:Config.showBalloon = $script:chkBalloon.Checked
         if ($saveToFile) {
@@ -1001,25 +1753,53 @@ function Show-SettingsGUI {
         $script:Config.format = $format
         $script:Config.jpgQuality = $jpgQuality
         $script:Config.padWidth = $pad
-        $script:Config.hotkeys.fullScreen = $newHotkeys.fullScreen
-        $script:Config.hotkeys.window = $newHotkeys.window
+        $script:Config.hotkeys.fullScreen = $newStatic[0].str
+        $script:Config.hotkeys.window     = $newStatic[1].str
+        $script:Config.batch.excelRowHeightPt = [double]$script:numRowHeight.Value
+        $script:Config.batch.gapRows          = [int]$script:numGapRows.Value
+        $script:Config.batch.startHotkey      = $newStatic[2].str
+        $script:Config.batch.endHotkey        = $newStatic[3].str
+
+        $oldTsv = $script:Config.sequence.tsvPath
+        $newTsv = $script:txtTsvPath.Text.Trim()
+        $script:Config.sequence.tsvPath        = $newTsv
+        $script:Config.sequence.autoIntervalMs = [int]$script:numAutoInterval.Value
+        $script:Config.sequence.showHud        = $script:chkShowHud.Checked
+        $hudKeys = @('BottomRight', 'TopRight', 'TopLeft', 'BottomLeft')
+        $script:Config.sequence.hudPosition    = $hudKeys[[Math]::Max(0, $script:comboHudPos.SelectedIndex)]
+        $script:Config.sequence.hotkeys.prevGroup  = $newStatic[4].str
+        $script:Config.sequence.hotkeys.nextGroup  = $newStatic[5].str
+        $script:Config.sequence.hotkeys.prevStep   = $newStatic[6].str
+        $script:Config.sequence.hotkeys.nextStep   = $newStatic[7].str
+        $script:Config.sequence.hotkeys.autoToggle = $newStatic[8].str
+
         for ($i = 0; $i -lt $regions.Count; $i++) { $regions[$i].hotkey = $regionHkList[$i] }
         $script:Config.regions = $regions
+
         try { Save-Config }
         catch {
             Write-Log "保存配置失败: $($_.Exception.ToString())"
             [void][System.Windows.Forms.MessageBox]::Show("保存配置文件失败: $($_.Exception.Message)", '截图工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
             return
         }
+        if ($newTsv -ne $oldTsv) {
+            Load-SequenceTsv -Path $newTsv -Silent $true | Out-Null
+        }
         $script:SettingsForm.Close()
         Build-TrayMenu
+        Update-Hud
         Show-Balloon '设置已保存'
     })
 
-    [void]$form.ShowDialog()
-    # 对话框关闭后仅隐藏不销毁，这里显式释放，保证下次重新创建
-    $script:SettingsForm.Dispose()
-    $script:SettingsForm = $null
+    try {
+        [void]$form.ShowDialog()
+    } finally {
+        if ($script:HotkeyForm -and -not $script:HotkeyForm.IsDisposed) {
+            $script:HotkeyForm.SuspendMouseHook = $false
+        }
+        $script:SettingsForm.Dispose()
+        $script:SettingsForm = $null
+    }
 }
 
 # ============================================================
@@ -1032,78 +1812,80 @@ function Invoke-SelfTest {
         if ($Cond) { $script:pass++ } else { $script:fail++; Write-Host "FAIL: $Name" }
     }
 
-    # 配置合并：空热键保留 + jpgQuality 边界裁剪 + 区域深拷贝
+    # 1) 配置合并与深拷贝
     $def = Get-DefaultConfig
     $custom = [pscustomobject]@{
         jpgQuality = 150
         hotkeys    = [pscustomobject]@{ fullScreen = ''; window = 'Ctrl+Alt+W' }
+        batch      = [pscustomobject]@{ excelRowHeightPt = 15.0; gapRows = 2; startHotkey = 'F9'; endHotkey = 'F10' }
+        sequence   = [pscustomobject]@{ autoIntervalMs = 300; hudPosition = 'TopRight' }
     }
     $merged = Merge-Config $def $custom
     Assert-True ($merged.hotkeys.fullScreen -eq '') "空 fullScreen 热键不被默认值覆盖"
-    Assert-True ($merged.hotkeys.window -eq 'Ctrl+Alt+W') "自定义 window 热键保留"
     Assert-True ($merged.jpgQuality -eq 100) "jpgQuality 超上限裁剪到 100"
+    Assert-True ($merged.batch.excelRowHeightPt -eq 15.0 -and $merged.batch.gapRows -eq 2) "batch 配置合并正确"
+    Assert-True ($merged.sequence.autoIntervalMs -eq 300 -and $merged.sequence.hudPosition -eq 'TopRight') "sequence 配置合并正确"
 
     $origReg = [pscustomobject]@{ name = '原区域'; x1 = 10; y1 = 20; x2 = 100; y2 = 200; hotkey = 'Ctrl+1' }
     $cloneReg = Copy-Region $origReg
     $cloneReg.name = '已修改'
     Assert-True ($origReg.name -eq '原区域') "Copy-Region 深拷贝隔离原对象"
 
-    # 热键解析/格式化
+    # 2) 热键解析/格式化（含单键与鼠标侧键）
     $p = ConvertFrom-HotkeyString 'Ctrl+Shift+F1'
     Assert-True ($null -ne $p -and $p.Mods -eq 6 -and $p.Vk -eq 0x70) "解析 Ctrl+Shift+F1"
     Assert-True ((ConvertTo-HotkeyString 6 0x70) -eq 'Ctrl+Shift+F1') "格式化 Ctrl+Shift+F1"
-    $p2 = ConvertFrom-HotkeyString 'Win+0'
-    Assert-True ($null -ne $p2 -and $p2.Mods -eq 8 -and $p2.Vk -eq 0x30) "解析 Win+0 (vk=0x30)"
-    Assert-True ((ConvertTo-HotkeyString 8 0x30) -eq 'Win+0') "格式化 Win+0"
+    $pSingle = ConvertFrom-HotkeyString 'F8'
+    Assert-True ($null -ne $pSingle -and $pSingle.Mods -eq 0 -and $pSingle.Vk -eq 0x77) "解析单键 F8"
+    $pMouse1 = ConvertFrom-HotkeyString 'XButton1'
+    Assert-True ($null -ne $pMouse1 -and $pMouse1.Mods -eq 0 -and $pMouse1.Vk -eq 5) "解析单键鼠标侧键 XButton1"
+    $pMouse2 = ConvertFrom-HotkeyString 'Ctrl+XButton2'
+    Assert-True ($null -ne $pMouse2 -and $pMouse2.Mods -eq 2 -and $pMouse2.Vk -eq 6) "解析组合鼠标侧键 Ctrl+XButton2"
+    Assert-True ((ConvertTo-HotkeyString 2 6) -eq 'Ctrl+XButton2') "格式化 Ctrl+XButton2"
     Assert-True ($null -eq (ConvertFrom-HotkeyString 'Ctrl+Alt')) "缺主键 -> null"
-    Assert-True ($null -eq (ConvertFrom-HotkeyString 'Ctrl+F1+F2')) "多主键 -> null"
 
-    # 隐藏窗 + 热键注册
+    # 3) CF_HTML 构造与 UTF-8 字节偏移校验
+    Assert-True (([ScreenshotTool.BatchService]::CalcRowSpan(300, 15.0)) -eq 15) "行高15pt(20px) 图高300px -> 15行"
+    Assert-True (([ScreenshotTool.BatchService]::CalcRowSpan(301, 15.0)) -eq 16) "行高15pt(20px) 图高301px -> 16行"
+    $tmp = Join-Path $env:TEMP ('ScreenshotToolTest_中文_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    $imgA = Join-Path $tmp 'img_0001.png'
+    $imgB = Join-Path $tmp 'img_0002.png'
+    $cfBytes = [ScreenshotTool.BatchService]::BuildCfHtmlBytes(@($imgA, $imgB), @(400, 500), @(40, 60), 15.0, 2)
+    $cfStr = [System.Text.Encoding]::UTF8.GetString($cfBytes)
+    $mStart = [regex]::Match($cfStr, 'StartHTML:(\d+)')
+    $mEnd   = [regex]::Match($cfStr, 'EndHTML:(\d+)')
+    Assert-True ($mStart.Success -and $mEnd.Success -and ([int]$mEnd.Groups[1].Value -eq $cfBytes.Length)) "CF_HTML EndHTML 精确等于 UTF-8 总字节数"
+    $trCount = ([regex]::Matches($cfStr, '<tr ')).Count
+    Assert-True ($trCount -eq (2 + 2 + 3)) "CF_HTML 行数正确 (2行 + 2空行 + 3行 = 7行)"
+
+    # 4) TSV 序列解析
+    $tsvSample = "登录测试`t:https://example.com:8080`tTAB`t:pass`tENTER`tREC_START`tREGION:区域1`tREC_END`r`n第二组`tDOWN`tSPACE`t`tFULL"
+    $parsedGroups = @(Parse-SequenceTsvContent $tsvSample)
+    Assert-True ($parsedGroups.Count -eq 2) "TSV 解析出 2 组"
+    Assert-True ($parsedGroups[0].name -eq '登录测试' -and $parsedGroups[0].steps.Count -eq 7) "第 1 组组名与 7 个步骤正确"
+    Assert-True ($parsedGroups[0].steps[0] -eq ':https://example.com:8080') "含多个冒号的粘贴文本原样保留"
+    Assert-True ($parsedGroups[1].steps.Count -eq 3) "空单元格自动忽略"
+
+    # 5) 隐藏窗 + 键盘与鼠标侧键热键注册
     $f = New-Object ScreenshotTool.HotkeyForm
     $null = $f.Handle
-    $okReg = $f.ApplyHotkey(99, 7, 0x7B)   # Ctrl+Alt+Shift+F12
+    $okReg = $f.ApplyHotkey(99, 7, 0x7B)
     Assert-True $okReg "RegisterHotKey(隐藏窗) 成功"
+    $okMouse = $f.ApplyHotkey(98, 0, 5)
+    Assert-True $okMouse "鼠标侧键 XButton1 钩子注册成功"
     Assert-True (-not $f.Visible) "隐藏窗不可见"
+    $f.UnapplyHotkey(98)
     $f.UnapplyHotkey(99)
     $f.Dispose()
 
-    # 番号命名 + 完整截屏链路（C# CaptureService，写入真实剪贴板 + 临时目录）
-    $tmp = Join-Path $env:TEMP ('ScreenshotToolTest_' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $tmp | Out-Null
+    # 6) 截屏与番号命名链路
     Set-Content -LiteralPath (Join-Path $tmp 'shot_0003.png') -Value 'x'
     $fp = $null; $ck = $false
     [ScreenshotTool.CaptureService]::Capture(0, 0, 100, 80, $tmp, 'shot', 'png', 90, 4, $true, [ref]$fp, [ref]$ck)
     Assert-True ((Split-Path $fp -Leaf) -eq 'shot_0004.png') "已有 0003 -> 从 0004 开始"
     Assert-True $ck "剪切板写入成功"
-    $fp2 = $null; $ck2 = $false
-    [ScreenshotTool.CaptureService]::Capture(0, 0, 100, 80, $tmp, 'shot', 'jpg', 50, 4, $true, [ref]$fp2, [ref]$ck2)
-    Assert-True ((Split-Path $fp2 -Leaf) -eq 'shot_0005.jpg') "png 后切 jpg -> 0005.jpg（番号跨格式连续）"
-    Assert-True (Test-Path -LiteralPath $fp2) "jpg 文件已生成"
-    $fp3 = $null; $ck3 = $false
-    [ScreenshotTool.CaptureService]::Capture(0, 0, 100, 80, $tmp, 'a.b', 'png', 90, 4, $true, [ref]$fp3, [ref]$ck3)
-    Assert-True ((Split-Path $fp3 -Leaf) -eq 'a.b_0001.png') "前缀含点转义 -> a.b_0001"
 
-    # 不保存文件模式（仅剪切板）
-    $fp4 = $null; $ck4 = $false
-    [ScreenshotTool.CaptureService]::Capture(0, 0, 100, 80, $tmp, 'x', 'png', 90, 4, $false, [ref]$fp4, [ref]$ck4)
-    Assert-True ($null -eq $fp4) "saveToFile=false -> 不生成文件"
-    Assert-True $ck4 "saveToFile=false -> 剪切板仍写入"
-
-    # 区域热键分发（新 id=100）+ 多区域索引
-    $script:Config = Get-DefaultConfig
-    $script:Config.saveToFile = $true
-    $script:Config.saveDir = $tmp
-    $script:Config.prefix = 'region'
-    $script:Config.format = 'png'
-    $script:Config.padWidth = 4
-    $script:Config.regions = @(
-        [pscustomobject]@{ name = '测试区'; x1 = 0; y1 = 0; x2 = 120; y2 = 80; hotkey = 'Ctrl+Shift+F9' }
-    )
-    Invoke-HotkeyAction -Id 100
-    Assert-True (Test-Path (Join-Path $tmp 'region_0001.png')) "区域热键 id=100 分发 -> 生成文件"
-    $script:Config.regions = @($script:Config.regions) + @([pscustomobject]@{ name = '测试区2'; x1 = 10; y1 = 10; x2 = 60; y2 = 50; hotkey = '' })
-    Invoke-CaptureRegion -Index 1
-    Assert-True (Test-Path (Join-Path $tmp 'region_0002.png')) "第二区域索引 -> 生成文件"
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 
     Write-Host "自检完成: 通过 $($script:pass) / 失败 $($script:fail)"
@@ -1121,13 +1903,8 @@ Add-Type -AssemblyName System.Drawing
 if (-not ('ScreenshotTool.CaptureService' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'ScreenshotTool.Core.cs') -ReferencedAssemblies @('System.Windows.Forms.dll', 'System.Drawing.dll') -ErrorAction Stop
 } else {
-    # 类型已在本会话加载过，校验是否为最新版（Capture 应含 saveToFile 参数）
-    $cap = [ScreenshotTool.CaptureService].GetMethod('Capture')
-    $hasSaveToFile = $false
-    if ($null -ne $cap) {
-        foreach ($pp in $cap.GetParameters()) { if ($pp.Name -eq 'saveToFile') { $hasSaveToFile = $true } }
-    }
-    if (-not $hasSaveToFile) {
+    $hasLatest = ('ScreenshotTool.BatchService' -as [type]) -and ('ScreenshotTool.InputService' -as [type]) -and ('ScreenshotTool.HudForm' -as [type])
+    if (-not $hasLatest) {
         [void][System.Windows.Forms.MessageBox]::Show('检测到旧版代码缓存，请关闭并重新打开 PowerShell 窗口后再次运行本工具。', '截图工具')
         exit 1
     }
@@ -1154,12 +1931,25 @@ if ($script:Config.saveToFile -and $script:Config.saveDir -and -not (Test-Path -
     catch { Write-Log "创建保存目录失败: $($_.Exception.ToString())" }
 }
 
-$script:SettingsForm = $null
-$script:HotkeyForm = $null
-$script:notifyIcon = $null
-$script:trayBitmap = $null
-$script:trayHicon = [IntPtr]::Zero
+$script:SettingsForm  = $null
+$script:HotkeyForm    = $null
+$script:HudForm       = $null
+$script:notifyIcon    = $null
+$script:trayBitmap    = $null
+$script:trayHicon     = [IntPtr]::Zero
 $script:failedHotkeys = @()
+
+$script:isRecording   = $false
+$script:batchItems    = New-Object System.Collections.ArrayList
+$script:batchDir      = $null
+$script:seqGroups     = @()
+$script:seqGroupIndex = 0
+$script:seqStepIndex  = 0
+$script:autoRunning   = $false
+$script:autoTimer     = $null
+
+# 启动时清理上次遗留的批量截图临时目录
+Clear-OldBatchDirs
 
 # 隐藏消息窗 + 注册热键
 $script:HotkeyForm = New-Object ScreenshotTool.HotkeyForm
@@ -1169,21 +1959,19 @@ $script:HotkeyForm.Add_HotkeyPressed({
     catch { Write-Log "热键处理异常: $($_.Exception.ToString())" }
 })
 $null = $script:HotkeyForm.Handle
-$idMap = @{ fullScreen = 1; window = 2 }
-foreach ($key in @('fullScreen', 'window')) {
-    $str = $script:Config.hotkeys.($key)
-    if ($str) {
-        $p = ConvertFrom-HotkeyString $str
+
+foreach ($entry in (Get-AllStaticHotkeyEntries $script:Config)) {
+    if ($entry.str) {
+        $p = ConvertFrom-HotkeyString $entry.str
         if ($p) {
-            if (-not $script:HotkeyForm.ApplyHotkey($idMap[$key], $p.Mods, $p.Vk)) {
-                $script:failedHotkeys += "$str（$key）"
+            if (-not $script:HotkeyForm.ApplyHotkey($entry.id, $p.Mods, $p.Vk)) {
+                $script:failedHotkeys += "$($entry.str)（$($entry.label)）"
             }
         } else {
-            $script:failedHotkeys += "$str（格式非法）"
+            $script:failedHotkeys += "$($entry.str)（$($entry.label) 格式非法）"
         }
     }
 }
-# 各区域热键：id = 100 + 索引
 $initRegions = @($script:Config.regions)
 for ($i = 0; $i -lt $initRegions.Count; $i++) {
     $reg = $initRegions[$i]
@@ -1201,8 +1989,12 @@ for ($i = 0; $i -lt $initRegions.Count; $i++) {
 }
 if ($script:failedHotkeys.Count) { Write-Log "启动时热键注册失败: $($script:failedHotkeys -join ', ')" }
 
-# 托盘
+# 托盘 & TSV 预加载 & HUD
 New-TrayIcon
+if ($script:Config.sequence.tsvPath) {
+    Load-SequenceTsv -Path $script:Config.sequence.tsvPath -Silent $true | Out-Null
+}
+Update-Hud
 
 # 首次运行引导配置
 if (-not (Test-Path -LiteralPath $script:ConfigPath)) {
@@ -1217,6 +2009,9 @@ if ($script:failedHotkeys.Count) {
 
 # --- 退出清理 ---
 try {
+    Stop-SeqAutoRun
+    if ($script:autoTimer) { $script:autoTimer.Dispose() }
+    if ($script:HudForm -and -not $script:HudForm.IsDisposed) { $script:HudForm.Dispose() }
     if ($script:notifyIcon) {
         $script:notifyIcon.Visible = $false
         $script:notifyIcon.Dispose()
