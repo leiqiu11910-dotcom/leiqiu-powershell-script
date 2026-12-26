@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Runtime.InteropServices;
 using System.Collections.Generic;
 using System.Drawing;
@@ -125,10 +125,12 @@ namespace ScreenshotTool
             }
             if (vk == 0)
                 return true;
-            HotkeyDef nd = new HotkeyDef { Id = id, Mods = mods, Vk = vk };
-            _defs.Add(nd);
             if (IsHandleCreated)
-                return NativeMethods.RegisterHotKey(this.Handle, id, mods | NativeMethods.MOD_NOREPEAT, vk);
+            {
+                if (!NativeMethods.RegisterHotKey(this.Handle, id, mods | NativeMethods.MOD_NOREPEAT, vk))
+                    return false;
+            }
+            _defs.Add(new HotkeyDef { Id = id, Mods = mods, Vk = vk });
             return true;
         }
 
@@ -215,6 +217,9 @@ namespace ScreenshotTool
         {
             filePath = null;
             clipboardOk = false;
+            if (w <= 0 || h <= 0)
+                throw new ArgumentException("Capture width and height must be positive.");
+
             using (Bitmap bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
             {
                 using (Graphics g = Graphics.FromImage(bmp))
@@ -224,6 +229,10 @@ namespace ScreenshotTool
                 clipboardOk = TrySetClipboard(bmp);
                 if (saveToFile)
                 {
+                    if (string.IsNullOrWhiteSpace(saveDir))
+                        throw new ArgumentException("saveDir cannot be empty when saveToFile is true.");
+                    if (!System.IO.Directory.Exists(saveDir))
+                        System.IO.Directory.CreateDirectory(saveDir);
                     filePath = NextFileName(saveDir, prefix, format, padWidth);
                     SaveBitmap(bmp, filePath, format, jpgQuality);
                 }
@@ -249,6 +258,7 @@ namespace ScreenshotTool
 
         private static string NextFileName(string dir, string prefix, string format, int padWidth)
         {
+            int safePad = Math.Max(1, Math.Min(9, padWidth));
             string pattern = "^" + System.Text.RegularExpressions.Regex.Escape(prefix) + "_(\\d+)\\.(png|jpg|jpeg)$";
             System.Text.RegularExpressions.Regex re =
                 new System.Text.RegularExpressions.Regex(pattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
@@ -267,7 +277,7 @@ namespace ScreenshotTool
             string path;
             do
             {
-                string name = prefix + "_" + num.ToString("D" + padWidth.ToString()) + "." + format;
+                string name = prefix + "_" + num.ToString("D" + safePad.ToString()) + "." + format;
                 path = System.IO.Path.Combine(dir, name);
                 num++;
             } while (System.IO.File.Exists(path));
@@ -278,15 +288,26 @@ namespace ScreenshotTool
         {
             if (string.Equals(format, "jpg", StringComparison.OrdinalIgnoreCase))
             {
+                int safeQuality = Math.Max(10, Math.Min(100, jpgQuality));
                 System.Drawing.Imaging.ImageCodecInfo enc = null;
                 foreach (System.Drawing.Imaging.ImageCodecInfo c in System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders())
                 {
                     if (c.MimeType == "image/jpeg") { enc = c; break; }
                 }
-                System.Drawing.Imaging.EncoderParameters p = new System.Drawing.Imaging.EncoderParameters(1);
-                p.Param[0] = new System.Drawing.Imaging.EncoderParameter(
-                    System.Drawing.Imaging.Encoder.Quality, (long)jpgQuality);
-                bmp.Save(path, enc, p);
+                if (enc == null)
+                {
+                    bmp.Save(path, System.Drawing.Imaging.ImageFormat.Jpeg);
+                    return;
+                }
+                using (System.Drawing.Imaging.EncoderParameters p = new System.Drawing.Imaging.EncoderParameters(1))
+                {
+                    using (System.Drawing.Imaging.EncoderParameter ep = new System.Drawing.Imaging.EncoderParameter(
+                        System.Drawing.Imaging.Encoder.Quality, (long)safeQuality))
+                    {
+                        p.Param[0] = ep;
+                        bmp.Save(path, enc, p);
+                    }
+                }
             }
             else
             {
