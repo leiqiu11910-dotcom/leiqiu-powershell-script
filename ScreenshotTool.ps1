@@ -75,6 +75,7 @@ function Get-DefaultConfig {
         batch       = [pscustomobject]@{
             excelRowHeightPt = 18.75
             gapRows          = 1
+            maxHistory       = 20
             startHotkey      = ''
             endHotkey        = ''
         }
@@ -161,6 +162,9 @@ function Merge-Config($def, $c) {
     $gapRows = if ($bSrc -and $null -ne $bSrc.gapRows) { [int]$bSrc.gapRows } else { [int]$def.batch.gapRows }
     if ($gapRows -lt 0) { $gapRows = 0 }
     if ($gapRows -gt 20) { $gapRows = 20 }
+    $maxHistory = if ($bSrc -and $null -ne $bSrc.maxHistory) { [int]$bSrc.maxHistory } else { [int]$def.batch.maxHistory }
+    if ($maxHistory -lt 0) { $maxHistory = 0 }
+    if ($maxHistory -gt 9999) { $maxHistory = 9999 }
 
     # 按键序列配置
     $sSrc = $c.sequence
@@ -187,6 +191,7 @@ function Merge-Config($def, $c) {
         batch       = [pscustomobject]@{
             excelRowHeightPt = $rowHt
             gapRows          = $gapRows
+            maxHistory       = $maxHistory
             startHotkey      = Read-StringProp $bSrc 'startHotkey' $def.batch.startHotkey
             endHotkey        = Read-StringProp $bSrc 'endHotkey'   $def.batch.endHotkey
         }
@@ -351,26 +356,77 @@ function Update-Hud {
 }
 
 # ============================================================
-# 批量记录 → CF_HTML 粘贴 Excel
+# 批量记录 → 历史管理（脚本目录\temp\时间戳）+ CF_HTML 粘贴 Excel
 # ============================================================
-function Clear-OldBatchDirs {
-    $root = Join-Path $env:TEMP 'ScreenshotTool\Batch'
-    if (-not (Test-Path -LiteralPath $root -PathType Container)) { return }
-    try {
-        Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-            if ($_.FullName -ne $script:batchDir) {
-                Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
-            }
+$script:BatchRoot = Join-Path $PSScriptRoot 'temp'
+
+function Get-BatchHistoryDirs {
+    if (-not (Test-Path -LiteralPath $script:BatchRoot -PathType Container)) { return @() }
+    return @(Get-ChildItem -LiteralPath $script:BatchRoot -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^\d{8}_\d{6}(_\d+)?$' } |
+        Sort-Object -Property Name)
+}
+
+function Prune-BatchHistory {
+    param([int]$MaxKeep = -1)
+    if ($MaxKeep -lt 0) {
+        $MaxKeep = if ($script:Config -and $null -ne $script:Config.batch.maxHistory) { [int]$script:Config.batch.maxHistory } else { 20 }
+    }
+    if ($MaxKeep -eq 0) { return }  # 0 表示永不自动删除
+    $dirs = @(Get-BatchHistoryDirs | Where-Object { $_.FullName -ne $script:batchDir })
+    $excess = $dirs.Count - $MaxKeep
+    if ($excess -le 0) { return }
+    for ($i = 0; $i -lt $excess; $i++) {
+        try {
+            Remove-Item -LiteralPath $dirs[$i].FullName -Recurse -Force -ErrorAction Stop
+        } catch {
+            Write-Log "清理历史批次失败 ($($dirs[$i].Name)): $($_.Exception.Message)"
         }
-    } catch {}
+    }
+}
+
+function Copy-BatchFolderToClipboard {
+    param([string]$FolderPath)
+    if (-not (Test-Path -LiteralPath $FolderPath -PathType Container)) {
+        Show-Balloon '该历史记录目录已不存在' 'warn'
+        return
+    }
+    $pngs = @(Get-ChildItem -LiteralPath $FolderPath -Filter '*.png' -File -ErrorAction SilentlyContinue | Sort-Object -Property Name)
+    if ($pngs.Count -eq 0) {
+        Show-Balloon '该历史记录中没有图片' 'warn'
+        return
+    }
+    try {
+        $paths = New-Object 'string[]' $pngs.Count
+        for ($i = 0; $i -lt $pngs.Count; $i++) { $paths[$i] = $pngs[$i].FullName }
+        $rowPt = [double]$script:Config.batch.excelRowHeightPt
+        $gap   = [int]$script:Config.batch.gapRows
+        $bytes = [ScreenshotTool.BatchService]::BuildCfHtmlFromFiles($paths, $rowPt, $gap)
+        $ok = [ScreenshotTool.BatchService]::TrySetClipboardHtml($bytes)
+        $folderName = Split-Path $FolderPath -Leaf
+        if ($ok) {
+            Show-Balloon "已将历史 [$folderName]（$($pngs.Count) 张）写入 Excel 剪贴板" 'info'
+        } else {
+            Show-Balloon '写入剪贴板失败，请重试' 'error'
+        }
+    } catch {
+        Write-Log "重复制历史批次失败: $($_.Exception.ToString())"
+        Show-Balloon "生成 Excel 剪贴板失败: $($_.Exception.Message)" 'error'
+    }
 }
 
 function Start-BatchRecord {
-    # 清理旧批次临时目录，为本次记录建新目录
-    $script:batchDir = $null
-    Clear-OldBatchDirs
-    $batchId = (Get-Date -Format 'yyyyMMdd_HHmmss') + '_' + ([guid]::NewGuid().ToString('N').Substring(0, 8))
-    $script:batchDir = Join-Path (Join-Path $env:TEMP 'ScreenshotTool\Batch') $batchId
+    if (-not (Test-Path -LiteralPath $script:BatchRoot -PathType Container)) {
+        New-Item -ItemType Directory -Path $script:BatchRoot -Force | Out-Null
+    }
+    $baseName = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $candidate = Join-Path $script:BatchRoot $baseName
+    $suffix = 2
+    while (Test-Path -LiteralPath $candidate) {
+        $candidate = Join-Path $script:BatchRoot ("{0}_{1}" -f $baseName, $suffix)
+        $suffix++
+    }
+    $script:batchDir = $candidate
     New-Item -ItemType Directory -Path $script:batchDir -Force | Out-Null
     $script:batchItems = New-Object System.Collections.ArrayList
     $script:isRecording = $true
@@ -386,6 +442,10 @@ function Stop-BatchRecord {
     $script:isRecording = $false
     $count = if ($script:batchItems) { $script:batchItems.Count } else { 0 }
     if ($count -eq 0) {
+        if ($script:batchDir -and (Test-Path -LiteralPath $script:batchDir)) {
+            Remove-Item -LiteralPath $script:batchDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $script:batchDir = $null
         Update-Hud
         Show-Balloon '记录已结束，未截取任何图片' 'warn'
         return
@@ -403,6 +463,9 @@ function Stop-BatchRecord {
         $gap   = [int]$script:Config.batch.gapRows
         $bytes = [ScreenshotTool.BatchService]::BuildCfHtmlBytes($paths, $widths, $heights, $rowPt, $gap)
         $ok = [ScreenshotTool.BatchService]::TrySetClipboardHtml($bytes)
+        $script:batchDir = $null
+        Prune-BatchHistory
+        if ($script:notifyIcon) { Build-TrayMenu }
         Update-Hud
         if ($ok) {
             Show-Balloon "记录结束：已将 $count 张图片写入 Excel 剪贴板，可直接 Ctrl+V 粘贴" 'info'
@@ -542,6 +605,26 @@ function Invoke-CaptureRegionByTarget {
 # ============================================================
 # TSV 按键序列解析、步进与自动执行
 # ============================================================
+function Unescape-PasteText {
+    param([string]$Raw)
+    if ([string]::IsNullOrEmpty($Raw)) { return '' }
+    $sb = New-Object System.Text.StringBuilder
+    $len = $Raw.Length
+    $i = 0
+    while ($i -lt $len) {
+        $ch = $Raw[$i]
+        if ($ch -eq '\' -and ($i + 1) -lt $len) {
+            $next = $Raw[$i + 1]
+            if ($next -eq 'n') { [void]$sb.Append("`r`n"); $i += 2; continue }
+            if ($next -eq 't') { [void]$sb.Append("`t");   $i += 2; continue }
+            if ($next -eq '\') { [void]$sb.Append('\');  $i += 2; continue }
+        }
+        [void]$sb.Append($ch)
+        $i++
+    }
+    return $sb.ToString()
+}
+
 function Parse-SequenceTsvContent {
     param([string]$Content)
     $groups = New-Object System.Collections.ArrayList
@@ -555,13 +638,13 @@ function Parse-SequenceTsvContent {
         if (-not $groupName) { continue }
         $steps = New-Object System.Collections.ArrayList
         for ($i = 1; $i -lt $cols.Count; $i++) {
-            $cell = $cols[$i]
-            if ($cell.StartsWith(':')) {
-                # 粘贴文本保留冒号后的原始内容（仅去掉末尾 \r）
-                [void]$steps.Add($cell.TrimEnd("`r"))
+            $cell = $cols[$i].TrimEnd("`r")
+            if ($cell.Length -eq 0) { continue }
+            if ($cell.StartsWith(':') -and -not $cell.StartsWith('::')) {
+                $cmd = $cell.Trim()
+                if ($cmd.Length -gt 1) { [void]$steps.Add($cmd) }
             } else {
-                $trimmed = $cell.Trim()
-                if ($trimmed) { [void]$steps.Add($trimmed) }
+                [void]$steps.Add($cell)
             }
         }
         [void]$groups.Add([pscustomobject]@{
@@ -600,37 +683,39 @@ function Load-SequenceTsv {
 function Invoke-SequenceToken {
     param([string]$Token)
     if ($null -eq $Token -or $Token.Length -eq 0) { return }
-    # 1) 粘贴文本：冒号 + 内容
-    if ($Token.StartsWith(':')) {
-        $text = $Token.Substring(1)
-        if (-not [ScreenshotTool.InputService]::PasteText($text)) {
-            Show-Balloon '粘贴文本失败（剪贴板被占用）' 'warn'
+    # 1) 单冒号开头（非 ::）= 内置操作指令（大小写不敏感）
+    if ($Token.StartsWith(':') -and -not $Token.StartsWith('::')) {
+        $cmd = $Token.Substring(1).Trim()
+        $upper = $cmd.ToUpperInvariant()
+        switch ($upper) {
+            'UP'        { [ScreenshotTool.InputService]::SendKeyWithWait(0x26); return }
+            'DOWN'      { [ScreenshotTool.InputService]::SendKeyWithWait(0x28); return }
+            'LEFT'      { [ScreenshotTool.InputService]::SendKeyWithWait(0x25); return }
+            'RIGHT'     { [ScreenshotTool.InputService]::SendKeyWithWait(0x27); return }
+            'TAB'       { [ScreenshotTool.InputService]::SendKeyWithWait(0x09); return }
+            'ENTER'     { [ScreenshotTool.InputService]::SendKeyWithWait(0x0D); return }
+            'RETURN'    { [ScreenshotTool.InputService]::SendKeyWithWait(0x0D); return }
+            'SPACE'     { [ScreenshotTool.InputService]::SendKeyWithWait(0x20); return }
+            'PASTE'     { [ScreenshotTool.InputService]::SendPaste(); return }
+            'FULL'      { Invoke-CaptureFullScreen; return }
+            'WIN'       { Invoke-CaptureWindow; return }
+            'REC_START' { Start-BatchRecord; return }
+            'REC_END'   { Stop-BatchRecord; return }
         }
+        if ($cmd -match '^(?i)REGION:(.+)$') {
+            Invoke-CaptureRegionByTarget -Target $Matches[1]
+            return
+        }
+        Write-Log "未知序列指令: $Token"
+        Show-Balloon "未知序列指令: $Token" 'warn'
         return
     }
-    # 2) 内置操作指令（大小写不敏感）
-    $upper = $Token.Trim().ToUpperInvariant()
-    switch ($upper) {
-        'UP'        { [ScreenshotTool.InputService]::SendKeyWithWait(0x26); return }
-        'DOWN'      { [ScreenshotTool.InputService]::SendKeyWithWait(0x28); return }
-        'LEFT'      { [ScreenshotTool.InputService]::SendKeyWithWait(0x25); return }
-        'RIGHT'     { [ScreenshotTool.InputService]::SendKeyWithWait(0x27); return }
-        'TAB'       { [ScreenshotTool.InputService]::SendKeyWithWait(0x09); return }
-        'ENTER'     { [ScreenshotTool.InputService]::SendKeyWithWait(0x0D); return }
-        'RETURN'    { [ScreenshotTool.InputService]::SendKeyWithWait(0x0D); return }
-        'SPACE'     { [ScreenshotTool.InputService]::SendKeyWithWait(0x20); return }
-        'PASTE'     { [ScreenshotTool.InputService]::SendPaste(); return }
-        'FULL'      { Invoke-CaptureFullScreen; return }
-        'WIN'       { Invoke-CaptureWindow; return }
-        'REC_START' { Start-BatchRecord; return }
-        'REC_END'   { Stop-BatchRecord; return }
+    # 2) 普通文本粘贴：若以 :: 开头则去掉首个冒号；支持 \n / \t / \\ 转义
+    $rawText = if ($Token.StartsWith('::')) { $Token.Substring(1) } else { $Token }
+    $text = Unescape-PasteText $rawText
+    if (-not [ScreenshotTool.InputService]::PasteText($text)) {
+        Show-Balloon '粘贴文本失败（剪贴板被占用）' 'warn'
     }
-    if ($Token -match '^(?i)REGION:(.+)$') {
-        Invoke-CaptureRegionByTarget -Target $Matches[1]
-        return
-    }
-    Write-Log "未知序列指令: $Token"
-    Show-Balloon "未知序列指令: $Token" 'warn'
 }
 
 function Invoke-SeqPrevGroup {
@@ -848,6 +933,36 @@ function Build-TrayMenu {
     [void]$mBatch.DropDownItems.Add($mRecStart)
     [void]$mBatch.DropDownItems.Add($mRecEnd)
     [void]$mBatch.DropDownItems.Add($mRecCancel)
+    [void]$mBatch.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+
+    $mHistory = New-Object System.Windows.Forms.ToolStripMenuItem('历史记录（点击重复制到剪贴板）')
+    $histDirs = @(Get-BatchHistoryDirs)
+    if ($histDirs.Count -eq 0) {
+        $emptyHist = New-Object System.Windows.Forms.ToolStripMenuItem('（暂无历史记录）')
+        $emptyHist.Enabled = $false
+        [void]$mHistory.DropDownItems.Add($emptyHist)
+    } else {
+        # 最新在前，托盘最多展示最近 30 条
+        [Array]::Reverse($histDirs)
+        $showMax = [Math]::Min(30, $histDirs.Count)
+        for ($i = 0; $i -lt $showMax; $i++) {
+            $hd = $histDirs[$i]
+            $imgCount = @(Get-ChildItem -LiteralPath $hd.FullName -Filter '*.png' -File -ErrorAction SilentlyContinue).Count
+            $hItem = New-Object System.Windows.Forms.ToolStripMenuItem("$($hd.Name)（${imgCount} 张）")
+            $hItem.Tag = $hd.FullName
+            $hItem.Add_Click({ param($s, $e) Copy-BatchFolderToClipboard -FolderPath ([string]$s.Tag) })
+            [void]$mHistory.DropDownItems.Add($hItem)
+        }
+    }
+    $mOpenTemp = New-Object System.Windows.Forms.ToolStripMenuItem('打开历史目录 (temp)')
+    $mOpenTemp.Add_Click({
+        if (-not (Test-Path -LiteralPath $script:BatchRoot -PathType Container)) {
+            New-Item -ItemType Directory -Path $script:BatchRoot -Force | Out-Null
+        }
+        Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$($script:BatchRoot)`""
+    })
+    [void]$mBatch.DropDownItems.Add($mHistory)
+    [void]$mBatch.DropDownItems.Add($mOpenTemp)
 
     # 按键序列子菜单
     $mSeq = New-Object System.Windows.Forms.ToolStripMenuItem('按键序列')
@@ -1400,14 +1515,14 @@ function Show-SettingsGUI {
     # Tab 2：多图贴 Excel
     # ============================================================
     $grpBatchExcel = New-Object System.Windows.Forms.GroupBox
-    $grpBatchExcel.Text = 'Excel 行高与间隔参数'
+    $grpBatchExcel.Text = 'Excel 行高、间隔与历史记录'
     $grpBatchExcel.Location = New-Object System.Drawing.Point((S 10), (S 10))
-    $grpBatchExcel.Size = New-Object System.Drawing.Size((S 548), (S 124))
+    $grpBatchExcel.Size = New-Object System.Drawing.Size((S 548), (S 156))
     $tabBatch.Controls.Add($grpBatchExcel)
 
-    $grpBatchExcel.Controls.Add((New-FormLabel 'Excel 行高 (pt):' 14 28 130 24))
+    $grpBatchExcel.Controls.Add((New-FormLabel 'Excel 行高 (pt):' 14 26 130 24))
     $script:numRowHeight = New-Object System.Windows.Forms.NumericUpDown
-    $script:numRowHeight.Location = New-Object System.Drawing.Point((S 150), (S 27))
+    $script:numRowHeight.Location = New-Object System.Drawing.Point((S 150), (S 25))
     $script:numRowHeight.Size = New-Object System.Drawing.Size((S 90), (S 24))
     $script:numRowHeight.DecimalPlaces = 2
     $script:numRowHeight.Increment = [decimal]0.25
@@ -1415,23 +1530,45 @@ function Show-SettingsGUI {
     $script:numRowHeight.Maximum = 200
     Set-NumValue $script:numRowHeight ([decimal]$script:Config.batch.excelRowHeightPt)
     $grpBatchExcel.Controls.Add($script:numRowHeight)
-    $grpBatchExcel.Controls.Add((New-FormLabel '日文 Excel 默认 18.75pt，中文默认 13.5pt' 252 28 282 24 $true))
+    $grpBatchExcel.Controls.Add((New-FormLabel '日文 Excel 默认 18.75pt，中文默认 13.5pt' 252 26 282 24 $true))
 
-    $grpBatchExcel.Controls.Add((New-FormLabel '图片间隔空行数:' 14 64 130 24))
+    $grpBatchExcel.Controls.Add((New-FormLabel '图片间隔空行数:' 14 60 130 24))
     $script:numGapRows = New-Object System.Windows.Forms.NumericUpDown
-    $script:numGapRows.Location = New-Object System.Drawing.Point((S 150), (S 63))
+    $script:numGapRows.Location = New-Object System.Drawing.Point((S 150), (S 59))
     $script:numGapRows.Size = New-Object System.Drawing.Size((S 90), (S 24))
     $script:numGapRows.Minimum = 0
     $script:numGapRows.Maximum = 20
     Set-NumValue $script:numGapRows ([int]$script:Config.batch.gapRows)
     $grpBatchExcel.Controls.Add($script:numGapRows)
-    $grpBatchExcel.Controls.Add((New-FormLabel '相邻两张图片之间额外插入的空行数' 252 64 282 24 $true))
+    $grpBatchExcel.Controls.Add((New-FormLabel '相邻两张图片之间额外插入的空行数' 252 60 282 24 $true))
 
-    $grpBatchExcel.Controls.Add((New-FormLabel '图片按原始像素比例写入 CF_HTML 复合表格，在 Excel 中按一次 Ctrl+V 即可顺序贴入。' 14 94 520 20 $true))
+    $grpBatchExcel.Controls.Add((New-FormLabel '历史最大条数:' 14 94 130 24))
+    $script:numMaxHistory = New-Object System.Windows.Forms.NumericUpDown
+    $script:numMaxHistory.Location = New-Object System.Drawing.Point((S 150), (S 93))
+    $script:numMaxHistory.Size = New-Object System.Drawing.Size((S 90), (S 24))
+    $script:numMaxHistory.Minimum = 0
+    $script:numMaxHistory.Maximum = 9999
+    Set-NumValue $script:numMaxHistory ([int]$script:Config.batch.maxHistory)
+    $grpBatchExcel.Controls.Add($script:numMaxHistory)
+    $grpBatchExcel.Controls.Add((New-FormLabel '0 = 永不自动删除（存于 temp 目录）' 252 94 206 24 $true))
+
+    $btnOpenTemp = New-Object System.Windows.Forms.Button
+    $btnOpenTemp.Text = '打开目录'
+    $btnOpenTemp.Location = New-Object System.Drawing.Point((S 464), (S 92))
+    $btnOpenTemp.Size = New-Object System.Drawing.Size((S 70), (S 26))
+    $btnOpenTemp.Add_Click({
+        if (-not (Test-Path -LiteralPath $script:BatchRoot -PathType Container)) {
+            New-Item -ItemType Directory -Path $script:BatchRoot -Force | Out-Null
+        }
+        Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$($script:BatchRoot)`""
+    })
+    $grpBatchExcel.Controls.Add($btnOpenTemp)
+
+    $grpBatchExcel.Controls.Add((New-FormLabel '图片按原始像素比例写入 CF_HTML 复合表格，可在托盘菜单「历史记录」随时重复制。' 14 126 520 20 $true))
 
     $grpBatchHotkeys = New-Object System.Windows.Forms.GroupBox
     $grpBatchHotkeys.Text = '多图记录热键'
-    $grpBatchHotkeys.Location = New-Object System.Drawing.Point((S 10), (S 146))
+    $grpBatchHotkeys.Location = New-Object System.Drawing.Point((S 10), (S 176))
     $grpBatchHotkeys.Size = New-Object System.Drawing.Size((S 548), (S 100))
     $tabBatch.Controls.Add($grpBatchHotkeys)
 
@@ -1451,15 +1588,15 @@ function Show-SettingsGUI {
 
     $grpBatchTips = New-Object System.Windows.Forms.GroupBox
     $grpBatchTips.Text = '使用流程说明'
-    $grpBatchTips.Location = New-Object System.Drawing.Point((S 10), (S 258))
-    $grpBatchTips.Size = New-Object System.Drawing.Size((S 548), (S 130))
+    $grpBatchTips.Location = New-Object System.Drawing.Point((S 10), (S 288))
+    $grpBatchTips.Size = New-Object System.Drawing.Size((S 548), (S 136))
     $tabBatch.Controls.Add($grpBatchTips)
 
-    $batchGuide = "1. 按「开始记录」热键（或托盘菜单）进入记录状态。`r`n" +
+    $batchGuide = "1. 按「开始记录」热键（或托盘菜单），在脚本目录\temp\时间戳\ 下创建本次批次。`r`n" +
                   "2. 使用全屏 / 窗口 / 固定区域热键连续截多张图（记录期间不覆写剪贴板）。`r`n" +
-                  "3. 按「结束记录」热键，工具自动计算每张图跨行数并写入 CF_HTML 剪贴板。`r`n" +
-                  "4. 切到 Excel 目标单元格，按一次 Ctrl+V 即可按序贴入且互不遮挡。"
-    $grpBatchTips.Controls.Add((New-FormLabel $batchGuide 14 24 520 96 $true))
+                  "3. 按「结束记录」热键，自动计算每张图跨行数并写入 CF_HTML 剪贴板。`r`n" +
+                  "4. 切到 Excel 按一次 Ctrl+V 即可贴入；旧批次可在托盘「历史记录」中随时重复制。"
+    $grpBatchTips.Controls.Add((New-FormLabel $batchGuide 14 24 520 102 $true))
 
     # ============================================================
     # Tab 3：按键序列
@@ -1601,12 +1738,12 @@ function Show-SettingsGUI {
     $grpTsvSyntax.Size = New-Object System.Drawing.Size((S 548), (S 162))
     $tabSeq.Controls.Add($grpTsvSyntax)
 
-    $tsvHelp = "• 粘贴文本： :要粘贴的内容  （冒号开头，自动写入剪贴板并 Ctrl+V）`r`n" +
-               "• 模拟按键： UP / DOWN / LEFT / RIGHT / TAB / ENTER / SPACE`r`n" +
-               "• 截图操作： FULL（全屏） / WIN（当前窗口） / REGION:区域名（固定区域）`r`n" +
-               "• 批量记录： REC_START（开始记录） / REC_END（结束记录并生成 Excel 剪贴板）`r`n" +
-               "• 直接粘贴： PASTE（发送 Ctrl+V，可配合 REC_END 直接贴入 Excel）`r`n" +
-               "示例行： 测试组1[Tab]:admin[Tab]TAB[Tab]:123456[Tab]ENTER[Tab]REC_START[Tab]WIN[Tab]REC_END"
+    $tsvHelp = "• 粘贴文本： 直接写文本即可；以冒号开头时用双冒号转义（::abc → :abc）`r`n" +
+               "• 文本转义： \n（换行） / \t（Tab） / \\（反斜杠）；其他 \x 原样保留`r`n" +
+               "• 模拟按键： :UP / :DOWN / :LEFT / :RIGHT / :TAB / :ENTER / :SPACE`r`n" +
+               "• 截图操作： :FULL（全屏） / :WIN（当前窗口） / :REGION:区域名`r`n" +
+               "• 批量与粘贴： :REC_START / :REC_END / :PASTE（发送 Ctrl+V）`r`n" +
+               "示例行： 测试组1[Tab]admin[Tab]:TAB[Tab]123456[Tab]:ENTER[Tab]:REC_START[Tab]:WIN[Tab]:REC_END"
     $grpTsvSyntax.Controls.Add((New-FormLabel $tsvHelp 14 22 520 132 $true))
 
     # 初始化 Tab 1 状态
@@ -1757,6 +1894,7 @@ function Show-SettingsGUI {
         $script:Config.hotkeys.window     = $newStatic[1].str
         $script:Config.batch.excelRowHeightPt = [double]$script:numRowHeight.Value
         $script:Config.batch.gapRows          = [int]$script:numGapRows.Value
+        $script:Config.batch.maxHistory       = [int]$script:numMaxHistory.Value
         $script:Config.batch.startHotkey      = $newStatic[2].str
         $script:Config.batch.endHotkey        = $newStatic[3].str
 
@@ -1785,6 +1923,7 @@ function Show-SettingsGUI {
         if ($newTsv -ne $oldTsv) {
             Load-SequenceTsv -Path $newTsv -Silent $true | Out-Null
         }
+        Prune-BatchHistory
         $script:SettingsForm.Close()
         Build-TrayMenu
         Update-Hud
@@ -1859,13 +1998,17 @@ function Invoke-SelfTest {
     $trCount = ([regex]::Matches($cfStr, '<tr ')).Count
     Assert-True ($trCount -eq (2 + 2 + 3)) "CF_HTML 行数正确 (2行 + 2空行 + 3行 = 7行)"
 
-    # 4) TSV 序列解析
-    $tsvSample = "登录测试`t:https://example.com:8080`tTAB`t:pass`tENTER`tREC_START`tREGION:区域1`tREC_END`r`n第二组`tDOWN`tSPACE`t`tFULL"
+    # 4) TSV 序列解析与转义（新语法：普通文本直接粘贴，: 为指令，:: 转义前导冒号）
+    $tsvSample = "登录测试`thttps://example.com:8080`t:TAB`t::leadingColon`t:ENTER`t:REC_START`t:REGION:区域1`t:REC_END`r`n第二组`t:DOWN`t:SPACE`t`t:FULL"
     $parsedGroups = @(Parse-SequenceTsvContent $tsvSample)
     Assert-True ($parsedGroups.Count -eq 2) "TSV 解析出 2 组"
     Assert-True ($parsedGroups[0].name -eq '登录测试' -and $parsedGroups[0].steps.Count -eq 7) "第 1 组组名与 7 个步骤正确"
-    Assert-True ($parsedGroups[0].steps[0] -eq ':https://example.com:8080') "含多个冒号的粘贴文本原样保留"
+    Assert-True ($parsedGroups[0].steps[0] -eq 'https://example.com:8080') "普通文本无需冒号前缀"
+    Assert-True ($parsedGroups[0].steps[2] -eq '::leadingColon') "双冒号转义文本保留原样待执行剥离"
     Assert-True ($parsedGroups[1].steps.Count -eq 3) "空单元格自动忽略"
+    Assert-True ((Unescape-PasteText 'a\nb\tc\\d') -eq "a`r`nb`tc\d") "Unescape-PasteText 正确处理 \n \t \\"
+    Assert-True ((Unescape-PasteText 'C:\Users\abc') -eq 'C:\Users\abc') "未知反斜杠转义原样保留"
+    Assert-True ($merged.batch.maxHistory -eq 20) "batch.maxHistory 默认 20"
 
     # 5) 隐藏窗 + 键盘与鼠标侧键热键注册
     $f = New-Object ScreenshotTool.HotkeyForm
@@ -1903,7 +2046,7 @@ Add-Type -AssemblyName System.Drawing
 if (-not ('ScreenshotTool.CaptureService' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'ScreenshotTool.Core.cs') -ReferencedAssemblies @('System.Windows.Forms.dll', 'System.Drawing.dll') -ErrorAction Stop
 } else {
-    $hasLatest = ('ScreenshotTool.BatchService' -as [type]) -and ('ScreenshotTool.InputService' -as [type]) -and ('ScreenshotTool.HudForm' -as [type])
+    $hasLatest = ('ScreenshotTool.BatchService' -as [type]) -and ('ScreenshotTool.InputService' -as [type]) -and ('ScreenshotTool.HudForm' -as [type]) -and ($null -ne [ScreenshotTool.BatchService].GetMethod('BuildCfHtmlFromFiles'))
     if (-not $hasLatest) {
         [void][System.Windows.Forms.MessageBox]::Show('检测到旧版代码缓存，请关闭并重新打开 PowerShell 窗口后再次运行本工具。', '截图工具')
         exit 1
@@ -1948,8 +2091,8 @@ $script:seqStepIndex  = 0
 $script:autoRunning   = $false
 $script:autoTimer     = $null
 
-# 启动时清理上次遗留的批量截图临时目录
-Clear-OldBatchDirs
+# 启动时按 maxHistory 清理超出的多图历史记录
+Prune-BatchHistory
 
 # 隐藏消息窗 + 注册热键
 $script:HotkeyForm = New-Object ScreenshotTool.HotkeyForm

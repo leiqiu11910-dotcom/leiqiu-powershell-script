@@ -755,6 +755,23 @@ namespace ScreenshotTool
             return utf8.GetBytes(header + htmlPrefix + frag.ToString() + htmlSuffix);
         }
 
+        public static byte[] BuildCfHtmlFromFiles(string[] imagePaths, double rowHeightPt, int gapRows)
+        {
+            if (imagePaths == null || imagePaths.Length == 0)
+                throw new ArgumentException("imagePaths cannot be empty.");
+            int[] widths = new int[imagePaths.Length];
+            int[] heights = new int[imagePaths.Length];
+            for (int i = 0; i < imagePaths.Length; i++)
+            {
+                using (Image img = Image.FromFile(imagePaths[i]))
+                {
+                    widths[i] = img.Width;
+                    heights[i] = img.Height;
+                }
+            }
+            return BuildCfHtmlBytes(imagePaths, widths, heights, rowHeightPt, gapRows);
+        }
+
         public static string BuildCfHtmlString(string[] imagePaths, int[] imageWidths, int[] imageHeights, double rowHeightPt, int gapRows)
         {
             byte[] bytes = BuildCfHtmlBytes(imagePaths, imageWidths, imageHeights, rowHeightPt, gapRows);
