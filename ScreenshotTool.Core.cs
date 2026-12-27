@@ -913,4 +913,252 @@ namespace ScreenshotTool
             Location = new Point(x, y);
         }
     }
+
+    /// <summary>
+    /// 全虚拟屏冻结遮罩框选窗体：支持任意方向拖拽框选、实时像素尺寸浮标与 4x 局部放大镜。
+    /// </summary>
+    public class RegionSelectorForm : Form
+    {
+        private Bitmap _snapshot;
+        private Rectangle _virtualScreen;
+        private bool _dragging = false;
+        private Point _startPt;
+        private Point _currPt;
+        private Point _mousePt;
+        private Font _infoFont;
+        private Font _hintFont;
+
+        public Rectangle SelectedScreenRect { get; private set; }
+
+        private RegionSelectorForm(Bitmap snapshot, Rectangle virtualScreen)
+        {
+            _snapshot = snapshot;
+            _virtualScreen = virtualScreen;
+            _infoFont = new Font("Microsoft YaHei UI", 9, FontStyle.Bold);
+            _hintFont = new Font("Microsoft YaHei UI", 8.5f);
+
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            Location = new Point(virtualScreen.X, virtualScreen.Y);
+            Size = new Size(virtualScreen.Width, virtualScreen.Height);
+            Cursor = Cursors.Cross;
+            DoubleBuffered = true;
+            KeyPreview = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+
+            Point cur = Cursor.Position;
+            _mousePt = new Point(cur.X - virtualScreen.X, cur.Y - virtualScreen.Y);
+        }
+
+        public static bool SelectRegion(out int x1, out int y1, out int x2, out int y2)
+        {
+            x1 = 0; y1 = 0; x2 = 0; y2 = 0;
+            Rectangle vs = SystemInformation.VirtualScreen;
+            using (Bitmap snap = new Bitmap(vs.Width, vs.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(snap))
+                {
+                    g.CopyFromScreen(vs.X, vs.Y, 0, 0, new Size(vs.Width, vs.Height));
+                }
+                using (RegionSelectorForm dlg = new RegionSelectorForm(snap, vs))
+                {
+                    if (dlg.ShowDialog() == DialogResult.OK && dlg.SelectedScreenRect.Width > 0 && dlg.SelectedScreenRect.Height > 0)
+                    {
+                        x1 = dlg.SelectedScreenRect.Left;
+                        y1 = dlg.SelectedScreenRect.Top;
+                        x2 = dlg.SelectedScreenRect.Right;
+                        y2 = dlg.SelectedScreenRect.Bottom;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_infoFont != null) { _infoFont.Dispose(); _infoFont = null; }
+                if (_hintFont != null) { _hintFont.Dispose(); _hintFont = null; }
+            }
+            base.Dispose(disposing);
+        }
+
+        private Rectangle GetNormalizedClientRect()
+        {
+            int left = Math.Min(_startPt.X, _currPt.X);
+            int top = Math.Min(_startPt.Y, _currPt.Y);
+            int right = Math.Max(_startPt.X, _currPt.X);
+            int bottom = Math.Max(_startPt.Y, _currPt.Y);
+            return new Rectangle(left, top, right - left, bottom - top);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Escape)
+            {
+                DialogResult = DialogResult.Cancel;
+                Close();
+                return;
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Right)
+            {
+                DialogResult = DialogResult.Cancel;
+                Close();
+                return;
+            }
+            if (e.Button == MouseButtons.Left)
+            {
+                _dragging = true;
+                _startPt = e.Location;
+                _currPt = e.Location;
+                _mousePt = e.Location;
+                Invalidate();
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            _mousePt = e.Location;
+            if (_dragging)
+                _currPt = e.Location;
+            Invalidate();
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (_dragging && e.Button == MouseButtons.Left)
+            {
+                _dragging = false;
+                _currPt = e.Location;
+                Rectangle r = GetNormalizedClientRect();
+                if (r.Width >= 2 && r.Height >= 2)
+                {
+                    SelectedScreenRect = new Rectangle(
+                        r.X + _virtualScreen.X,
+                        r.Y + _virtualScreen.Y,
+                        r.Width,
+                        r.Height);
+                    DialogResult = DialogResult.OK;
+                    Close();
+                }
+                else
+                {
+                    Invalidate();
+                }
+            }
+            base.OnMouseUp(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.DrawImageUnscaled(_snapshot, 0, 0);
+
+            using (SolidBrush dim = new SolidBrush(Color.FromArgb(115, 0, 0, 0)))
+            {
+                g.FillRectangle(dim, 0, 0, Width, Height);
+            }
+
+            if (_dragging)
+            {
+                Rectangle sel = GetNormalizedClientRect();
+                if (sel.Width > 0 && sel.Height > 0)
+                {
+                    // 选区内还原清晰原图
+                    g.DrawImage(_snapshot, sel, sel, GraphicsUnit.Pixel);
+                    using (Pen border = new Pen(Color.FromArgb(52, 160, 255), 2f))
+                    {
+                        g.DrawRectangle(border, sel.X, sel.Y, sel.Width, sel.Height);
+                    }
+
+                    int sx1 = sel.Left + _virtualScreen.X;
+                    int sy1 = sel.Top + _virtualScreen.Y;
+                    int sx2 = sel.Right + _virtualScreen.X;
+                    int sy2 = sel.Bottom + _virtualScreen.Y;
+                    string info = string.Format("({0}, {1}) → ({2}, {3})   {4} × {5} px", sx1, sy1, sx2, sy2, sel.Width, sel.Height);
+                    SizeF sz = g.MeasureString(info, _infoFont);
+                    int bw = (int)Math.Ceiling(sz.Width) + 14;
+                    int bh = (int)Math.Ceiling(sz.Height) + 8;
+                    int bx = sel.X;
+                    int by = sel.Y - bh - 6;
+                    if (by < 4) by = sel.Y + 6;
+                    if (bx + bw > Width - 4) bx = Width - bw - 4;
+                    if (bx < 4) bx = 4;
+
+                    using (SolidBrush bg = new SolidBrush(Color.FromArgb(220, 24, 26, 32)))
+                    using (SolidBrush fg = new SolidBrush(Color.White))
+                    {
+                        g.FillRectangle(bg, bx, by, bw, bh);
+                        g.DrawString(info, _infoFont, fg, bx + 7, by + 4);
+                    }
+                }
+            }
+            else
+            {
+                // 未拖拽时绘制轻量十字辅助线，方便对齐起点
+                using (Pen guide = new Pen(Color.FromArgb(140, 52, 160, 255), 1f))
+                {
+                    g.DrawLine(guide, _mousePt.X, 0, _mousePt.X, Height);
+                    g.DrawLine(guide, 0, _mousePt.Y, Width, _mousePt.Y);
+                }
+            }
+
+            // 4x 局部像素放大镜（贴近光标，自动避开屏幕边缘）
+            int magSize = 112;
+            int srcHalf = 14; // 28x28 采样放大 4 倍 = 112x112
+            int mx = _mousePt.X + 20;
+            int my = _mousePt.Y + 20;
+            int panelH = magSize + 36;
+            if (mx + magSize + 8 > Width) mx = _mousePt.X - magSize - 24;
+            if (my + panelH + 8 > Height) my = _mousePt.Y - panelH - 24;
+            if (mx < 4) mx = 4;
+            if (my < 4) my = 4;
+
+            using (SolidBrush magBg = new SolidBrush(Color.FromArgb(230, 24, 26, 32)))
+            using (Pen magBorder = new Pen(Color.FromArgb(90, 175, 255), 1.5f))
+            {
+                g.FillRectangle(magBg, mx - 2, my - 2, magSize + 4, panelH + 4);
+                Rectangle dstRect = new Rectangle(mx, my, magSize, magSize);
+                Rectangle srcRect = new Rectangle(_mousePt.X - srcHalf, _mousePt.Y - srcHalf, srcHalf * 2, srcHalf * 2);
+
+                System.Drawing.Drawing2D.InterpolationMode oldMode = g.InterpolationMode;
+                System.Drawing.Drawing2D.PixelOffsetMode oldOffset = g.PixelOffsetMode;
+                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
+                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+                g.DrawImage(_snapshot, dstRect, srcRect, GraphicsUnit.Pixel);
+                g.InterpolationMode = oldMode;
+                g.PixelOffsetMode = oldOffset;
+
+                int cx = mx + magSize / 2;
+                int cy = my + magSize / 2;
+                using (Pen cross = new Pen(Color.FromArgb(200, 255, 80, 80), 1f))
+                {
+                    g.DrawLine(cross, cx, my, cx, my + magSize);
+                    g.DrawLine(cross, mx, cy, mx + magSize, cy);
+                }
+                g.DrawRectangle(magBorder, mx - 2, my - 2, magSize + 4, panelH + 4);
+
+                int curScreenX = _mousePt.X + _virtualScreen.X;
+                int curScreenY = _mousePt.Y + _virtualScreen.Y;
+                string coord = string.Format("X:{0}  Y:{1}", curScreenX, curScreenY);
+                using (SolidBrush fg = new SolidBrush(Color.White))
+                using (SolidBrush subFg = new SolidBrush(Color.FromArgb(180, 185, 195)))
+                {
+                    g.DrawString(coord, _hintFont, fg, mx + 2, my + magSize + 3);
+                    g.DrawString("左键框选 · 右键/Esc取消", _hintFont, subFg, mx + 2, my + magSize + 19);
+                }
+            }
+        }
+    }
 }

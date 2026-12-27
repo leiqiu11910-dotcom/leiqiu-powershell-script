@@ -1128,6 +1128,7 @@ function Update-RegionSizeLabel {
 function Update-RegionEditorState {
     $hasSelection = ($script:listRegions.SelectedIndex -ge 0 -and @($script:editRegions).Count -gt 0)
     $script:btnDelRegion.Enabled = $hasSelection
+    if ($script:btnPickRegion) { $script:btnPickRegion.Enabled = $hasSelection }
     $script:txtRegionName.Enabled = $hasSelection
     $script:boxRegionHotkey.Enabled = $hasSelection
     $script:numX1.Enabled = $hasSelection
@@ -1438,7 +1439,7 @@ function Show-SettingsGUI {
     $btnAddRegion = New-Object System.Windows.Forms.Button
     $btnAddRegion.Text = '添加区域'
     $btnAddRegion.Location = New-Object System.Drawing.Point((S 442), (S 22))
-    $btnAddRegion.Size = New-Object System.Drawing.Size((S 92), (S 28))
+    $btnAddRegion.Size = New-Object System.Drawing.Size((S 92), (S 26))
     $btnAddRegion.Add_Click({
         $n = @($script:editRegions).Count + 1
         $script:editRegions = @($script:editRegions) + @([pscustomobject]@{
@@ -1450,8 +1451,8 @@ function Show-SettingsGUI {
 
     $script:btnDelRegion = New-Object System.Windows.Forms.Button
     $script:btnDelRegion.Text = '删除选中'
-    $script:btnDelRegion.Location = New-Object System.Drawing.Point((S 442), (S 56))
-    $script:btnDelRegion.Size = New-Object System.Drawing.Size((S 92), (S 28))
+    $script:btnDelRegion.Location = New-Object System.Drawing.Point((S 442), (S 53))
+    $script:btnDelRegion.Size = New-Object System.Drawing.Size((S 92), (S 26))
     $script:btnDelRegion.Add_Click({
         $idx = $script:listRegions.SelectedIndex
         if ($idx -ge 0) {
@@ -1464,6 +1465,44 @@ function Show-SettingsGUI {
         }
     })
     $grpRegions.Controls.Add($script:btnDelRegion)
+
+    $script:btnPickRegion = New-Object System.Windows.Forms.Button
+    $script:btnPickRegion.Text = '框选区域'
+    $script:btnPickRegion.Location = New-Object System.Drawing.Point((S 442), (S 84))
+    $script:btnPickRegion.Size = New-Object System.Drawing.Size((S 92), (S 26))
+    $script:btnPickRegion.Add_Click({
+        if ($script:listRegions.SelectedIndex -lt 0) { return }
+        $hudWasVisible = ($script:HudForm -and -not $script:HudForm.IsDisposed -and $script:HudForm.Visible)
+        $script:SettingsForm.Hide()
+        if ($hudWasVisible) { $script:HudForm.Hide() }
+        [System.Windows.Forms.Application]::DoEvents()
+        [System.Threading.Thread]::Sleep(150)
+        $rx1 = 0; $ry1 = 0; $rx2 = 0; $ry2 = 0
+        $picked = $false
+        try {
+            $picked = [ScreenshotTool.RegionSelectorForm]::SelectRegion([ref]$rx1, [ref]$ry1, [ref]$rx2, [ref]$ry2)
+        } catch {
+            Write-Log "框选区域异常: $($_.Exception.ToString())"
+            [void][System.Windows.Forms.MessageBox]::Show("框选失败: $($_.Exception.Message)", '截图工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        } finally {
+            if ($hudWasVisible -and $script:HudForm -and -not $script:HudForm.IsDisposed) { $script:HudForm.Show() }
+            $script:SettingsForm.Show()
+            $script:SettingsForm.Activate()
+        }
+        if ($picked) {
+            $script:syncingRegions = $true
+            try {
+                Set-NumValue $script:numX1 $rx1
+                Set-NumValue $script:numY1 $ry1
+                Set-NumValue $script:numX2 $rx2
+                Set-NumValue $script:numY2 $ry2
+            } finally {
+                $script:syncingRegions = $false
+            }
+            Sync-RegionFields $script:listRegions.SelectedIndex
+        }
+    })
+    $grpRegions.Controls.Add($script:btnPickRegion)
 
     $grpRegions.Controls.Add((New-FormLabel '区域名称:' 14 120 68 24))
     $script:txtRegionName = New-Object System.Windows.Forms.TextBox
@@ -2046,7 +2085,7 @@ Add-Type -AssemblyName System.Drawing
 if (-not ('ScreenshotTool.CaptureService' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'ScreenshotTool.Core.cs') -ReferencedAssemblies @('System.Windows.Forms.dll', 'System.Drawing.dll') -ErrorAction Stop
 } else {
-    $hasLatest = ('ScreenshotTool.BatchService' -as [type]) -and ('ScreenshotTool.InputService' -as [type]) -and ('ScreenshotTool.HudForm' -as [type]) -and ($null -ne [ScreenshotTool.BatchService].GetMethod('BuildCfHtmlFromFiles'))
+    $hasLatest = ('ScreenshotTool.BatchService' -as [type]) -and ('ScreenshotTool.InputService' -as [type]) -and ('ScreenshotTool.HudForm' -as [type]) -and ('ScreenshotTool.RegionSelectorForm' -as [type]) -and ($null -ne [ScreenshotTool.BatchService].GetMethod('BuildCfHtmlFromFiles'))
     if (-not $hasLatest) {
         [void][System.Windows.Forms.MessageBox]::Show('检测到旧版代码缓存，请关闭并重新打开 PowerShell 窗口后再次运行本工具。', '截图工具')
         exit 1
