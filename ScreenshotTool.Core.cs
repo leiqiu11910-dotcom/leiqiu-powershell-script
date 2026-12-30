@@ -684,6 +684,11 @@ namespace ScreenshotTool
 
         public static byte[] BuildCfHtmlBytes(string[] imagePaths, int[] imageWidths, int[] imageHeights, double rowHeightPt, int gapRows)
         {
+            return BuildCfHtmlBytes(imagePaths, imageWidths, imageHeights, rowHeightPt, gapRows, null, 0);
+        }
+
+        public static byte[] BuildCfHtmlBytes(string[] imagePaths, int[] imageWidths, int[] imageHeights, double rowHeightPt, int gapRows, string fontFamily, double fontSizePt)
+        {
             if (imagePaths == null || imagePaths.Length == 0)
                 throw new ArgumentException("imagePaths cannot be empty.");
 
@@ -692,6 +697,19 @@ namespace ScreenshotTool
             string ptStr = safePt.ToString("0.##", CultureInfo.InvariantCulture);
             int rowPxInt = Math.Max(1, (int)Math.Round(safePt * 96.0 / 72.0));
             string emptyRow = "<tr style=\"height:" + ptStr + "pt;mso-height-source:userset;\" height=\"" + rowPxInt.ToString(CultureInfo.InvariantCulture) + "\"><td></td></tr>\r\n";
+
+            StringBuilder tdCss = new StringBuilder("padding:0;vertical-align:top;");
+            if (!string.IsNullOrWhiteSpace(fontFamily))
+            {
+                string safeFont = fontFamily.Trim().Replace("\"", "").Replace(";", "").Replace("<", "").Replace(">", "");
+                if (safeFont.Length > 0)
+                    tdCss.Append("font-family:\"").Append(safeFont).Append("\";");
+            }
+            if (fontSizePt > 0)
+            {
+                double safeFontPt = Math.Max(6.0, Math.Min(72.0, fontSizePt));
+                tdCss.Append("font-size:").Append(safeFontPt.ToString("0.#", CultureInfo.InvariantCulture)).Append("pt;");
+            }
 
             StringBuilder frag = new StringBuilder();
             frag.Append("<table>\r\n");
@@ -723,7 +741,7 @@ namespace ScreenshotTool
 
             string htmlPrefix =
                 "<html xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\" xmlns=\"http://www.w3.org/TR/REC-html40\">\r\n" +
-                "<head><meta charset=\"utf-8\"><style>table{border-collapse:collapse;}td{padding:0;vertical-align:top;}</style></head>\r\n" +
+                "<head><meta charset=\"utf-8\"><style>table{border-collapse:collapse;}td{" + tdCss.ToString() + "}</style></head>\r\n" +
                 "<body>\r\n<!--StartFragment-->";
             string htmlSuffix = "<!--EndFragment-->\r\n</body>\r\n</html>";
 
@@ -757,6 +775,11 @@ namespace ScreenshotTool
 
         public static byte[] BuildCfHtmlFromFiles(string[] imagePaths, double rowHeightPt, int gapRows)
         {
+            return BuildCfHtmlFromFiles(imagePaths, rowHeightPt, gapRows, null, 0);
+        }
+
+        public static byte[] BuildCfHtmlFromFiles(string[] imagePaths, double rowHeightPt, int gapRows, string fontFamily, double fontSizePt)
+        {
             if (imagePaths == null || imagePaths.Length == 0)
                 throw new ArgumentException("imagePaths cannot be empty.");
             int[] widths = new int[imagePaths.Length];
@@ -769,7 +792,7 @@ namespace ScreenshotTool
                     heights[i] = img.Height;
                 }
             }
-            return BuildCfHtmlBytes(imagePaths, widths, heights, rowHeightPt, gapRows);
+            return BuildCfHtmlBytes(imagePaths, widths, heights, rowHeightPt, gapRows, fontFamily, fontSizePt);
         }
 
         public static string BuildCfHtmlString(string[] imagePaths, int[] imageWidths, int[] imageHeights, double rowHeightPt, int gapRows)

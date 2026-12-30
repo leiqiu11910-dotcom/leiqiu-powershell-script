@@ -76,6 +76,8 @@ function Get-DefaultConfig {
             excelRowHeightPt = 18.75
             gapRows          = 1
             maxHistory       = 20
+            fontFamily       = '游ゴシック'
+            fontSizePt       = 11.0
             startHotkey      = ''
             endHotkey        = ''
         }
@@ -165,6 +167,10 @@ function Merge-Config($def, $c) {
     $maxHistory = if ($bSrc -and $null -ne $bSrc.maxHistory) { [int]$bSrc.maxHistory } else { [int]$def.batch.maxHistory }
     if ($maxHistory -lt 0) { $maxHistory = 0 }
     if ($maxHistory -gt 9999) { $maxHistory = 9999 }
+    $fontFamily = Read-StringProp $bSrc 'fontFamily' $def.batch.fontFamily
+    $fontSizePt = if ($bSrc -and $null -ne $bSrc.fontSizePt) { [double]$bSrc.fontSizePt } else { [double]$def.batch.fontSizePt }
+    if ($fontSizePt -lt 6.0) { $fontSizePt = 6.0 }
+    if ($fontSizePt -gt 72.0) { $fontSizePt = 72.0 }
 
     # 按键序列配置
     $sSrc = $c.sequence
@@ -192,6 +198,8 @@ function Merge-Config($def, $c) {
             excelRowHeightPt = $rowHt
             gapRows          = $gapRows
             maxHistory       = $maxHistory
+            fontFamily       = $fontFamily
+            fontSizePt       = $fontSizePt
             startHotkey      = Read-StringProp $bSrc 'startHotkey' $def.batch.startHotkey
             endHotkey        = Read-StringProp $bSrc 'endHotkey'   $def.batch.endHotkey
         }
@@ -399,9 +407,11 @@ function Copy-BatchFolderToClipboard {
     try {
         $paths = New-Object 'string[]' $pngs.Count
         for ($i = 0; $i -lt $pngs.Count; $i++) { $paths[$i] = $pngs[$i].FullName }
-        $rowPt = [double]$script:Config.batch.excelRowHeightPt
-        $gap   = [int]$script:Config.batch.gapRows
-        $bytes = [ScreenshotTool.BatchService]::BuildCfHtmlFromFiles($paths, $rowPt, $gap)
+        $rowPt  = [double]$script:Config.batch.excelRowHeightPt
+        $gap    = [int]$script:Config.batch.gapRows
+        $fontNm = [string]$script:Config.batch.fontFamily
+        $fontSz = [double]$script:Config.batch.fontSizePt
+        $bytes = [ScreenshotTool.BatchService]::BuildCfHtmlFromFiles($paths, $rowPt, $gap, $fontNm, $fontSz)
         $ok = [ScreenshotTool.BatchService]::TrySetClipboardHtml($bytes)
         $folderName = Split-Path $FolderPath -Leaf
         if ($ok) {
@@ -459,9 +469,11 @@ function Stop-BatchRecord {
             $widths[$i]  = [int]$script:batchItems[$i].width
             $heights[$i] = [int]$script:batchItems[$i].height
         }
-        $rowPt = [double]$script:Config.batch.excelRowHeightPt
-        $gap   = [int]$script:Config.batch.gapRows
-        $bytes = [ScreenshotTool.BatchService]::BuildCfHtmlBytes($paths, $widths, $heights, $rowPt, $gap)
+        $rowPt  = [double]$script:Config.batch.excelRowHeightPt
+        $gap    = [int]$script:Config.batch.gapRows
+        $fontNm = [string]$script:Config.batch.fontFamily
+        $fontSz = [double]$script:Config.batch.fontSizePt
+        $bytes = [ScreenshotTool.BatchService]::BuildCfHtmlBytes($paths, $widths, $heights, $rowPt, $gap, $fontNm, $fontSz)
         $ok = [ScreenshotTool.BatchService]::TrySetClipboardHtml($bytes)
         $script:batchDir = $null
         Prune-BatchHistory
@@ -1554,14 +1566,54 @@ function Show-SettingsGUI {
     # Tab 2：多图贴 Excel
     # ============================================================
     $grpBatchExcel = New-Object System.Windows.Forms.GroupBox
-    $grpBatchExcel.Text = 'Excel 行高、间隔与历史记录'
+    $grpBatchExcel.Text = 'Excel 字体、行高与历史记录'
     $grpBatchExcel.Location = New-Object System.Drawing.Point((S 10), (S 10))
-    $grpBatchExcel.Size = New-Object System.Drawing.Size((S 548), (S 156))
+    $grpBatchExcel.Size = New-Object System.Drawing.Size((S 548), (S 192))
     $tabBatch.Controls.Add($grpBatchExcel)
 
-    $grpBatchExcel.Controls.Add((New-FormLabel 'Excel 行高 (pt):' 14 26 130 24))
+    $excelFontPresets = [ordered]@{
+        '游ゴシック'       = 18.75
+        'ＭＳ Ｐゴシック'  = 13.5
+        'ＭＳ ゴシック'    = 13.5
+        'メイリオ'         = 20.25
+        'Meiryo UI'        = 18.75
+        'BIZ UDPゴシック'  = 16.5
+        '游明朝'           = 18.75
+        'ＭＳ Ｐ明朝'      = 13.5
+        'ＭＳ 明朝'        = 13.5
+    }
+
+    $grpBatchExcel.Controls.Add((New-FormLabel 'Excel 字体名:' 14 24 110 24))
+    $script:comboExcelFont = New-Object System.Windows.Forms.ComboBox
+    $script:comboExcelFont.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDown
+    $script:comboExcelFont.Location = New-Object System.Drawing.Point((S 130), (S 23))
+    $script:comboExcelFont.Size = New-Object System.Drawing.Size((S 180), (S 24))
+    foreach ($fn in $excelFontPresets.Keys) { [void]$script:comboExcelFont.Items.Add($fn) }
+    $script:comboExcelFont.Text = [string]$script:Config.batch.fontFamily
+    $script:excelFontPresetsRef = $excelFontPresets
+    $script:comboExcelFont.Add_SelectionChangeCommitted({
+        $sel = [string]$script:comboExcelFont.SelectedItem
+        if ($sel -and $script:excelFontPresetsRef.Contains($sel)) {
+            Set-NumValue $script:numRowHeight ([decimal]$script:excelFontPresetsRef[$sel])
+        }
+    })
+    $grpBatchExcel.Controls.Add($script:comboExcelFont)
+
+    $grpBatchExcel.Controls.Add((New-FormLabel '字号 (pt):' 326 24 72 24))
+    $script:numFontSize = New-Object System.Windows.Forms.NumericUpDown
+    $script:numFontSize.Location = New-Object System.Drawing.Point((S 402), (S 23))
+    $script:numFontSize.Size = New-Object System.Drawing.Size((S 66), (S 24))
+    $script:numFontSize.DecimalPlaces = 1
+    $script:numFontSize.Increment = [decimal]0.5
+    $script:numFontSize.Minimum = 6
+    $script:numFontSize.Maximum = 72
+    Set-NumValue $script:numFontSize ([decimal]$script:Config.batch.fontSizePt)
+    $grpBatchExcel.Controls.Add($script:numFontSize)
+    $grpBatchExcel.Controls.Add((New-FormLabel 'pt' 474 24 30 24 $true))
+
+    $grpBatchExcel.Controls.Add((New-FormLabel 'Excel 行高 (pt):' 14 58 110 24))
     $script:numRowHeight = New-Object System.Windows.Forms.NumericUpDown
-    $script:numRowHeight.Location = New-Object System.Drawing.Point((S 150), (S 25))
+    $script:numRowHeight.Location = New-Object System.Drawing.Point((S 130), (S 57))
     $script:numRowHeight.Size = New-Object System.Drawing.Size((S 90), (S 24))
     $script:numRowHeight.DecimalPlaces = 2
     $script:numRowHeight.Increment = [decimal]0.25
@@ -1569,31 +1621,31 @@ function Show-SettingsGUI {
     $script:numRowHeight.Maximum = 200
     Set-NumValue $script:numRowHeight ([decimal]$script:Config.batch.excelRowHeightPt)
     $grpBatchExcel.Controls.Add($script:numRowHeight)
-    $grpBatchExcel.Controls.Add((New-FormLabel '日文 Excel 默认 18.75pt，中文默认 13.5pt' 252 26 282 24 $true))
+    $grpBatchExcel.Controls.Add((New-FormLabel '切换预设字体自动填入 11pt 默认行高，可手动微调' 232 58 302 24 $true))
 
-    $grpBatchExcel.Controls.Add((New-FormLabel '图片间隔空行数:' 14 60 130 24))
+    $grpBatchExcel.Controls.Add((New-FormLabel '图片间隔空行数:' 14 92 110 24))
     $script:numGapRows = New-Object System.Windows.Forms.NumericUpDown
-    $script:numGapRows.Location = New-Object System.Drawing.Point((S 150), (S 59))
+    $script:numGapRows.Location = New-Object System.Drawing.Point((S 130), (S 91))
     $script:numGapRows.Size = New-Object System.Drawing.Size((S 90), (S 24))
     $script:numGapRows.Minimum = 0
     $script:numGapRows.Maximum = 20
     Set-NumValue $script:numGapRows ([int]$script:Config.batch.gapRows)
     $grpBatchExcel.Controls.Add($script:numGapRows)
-    $grpBatchExcel.Controls.Add((New-FormLabel '相邻两张图片之间额外插入的空行数' 252 60 282 24 $true))
+    $grpBatchExcel.Controls.Add((New-FormLabel '相邻两张图片之间额外插入的空行数' 232 92 302 24 $true))
 
-    $grpBatchExcel.Controls.Add((New-FormLabel '历史最大条数:' 14 94 130 24))
+    $grpBatchExcel.Controls.Add((New-FormLabel '历史最大条数:' 14 126 110 24))
     $script:numMaxHistory = New-Object System.Windows.Forms.NumericUpDown
-    $script:numMaxHistory.Location = New-Object System.Drawing.Point((S 150), (S 93))
+    $script:numMaxHistory.Location = New-Object System.Drawing.Point((S 130), (S 125))
     $script:numMaxHistory.Size = New-Object System.Drawing.Size((S 90), (S 24))
     $script:numMaxHistory.Minimum = 0
     $script:numMaxHistory.Maximum = 9999
     Set-NumValue $script:numMaxHistory ([int]$script:Config.batch.maxHistory)
     $grpBatchExcel.Controls.Add($script:numMaxHistory)
-    $grpBatchExcel.Controls.Add((New-FormLabel '0 = 永不自动删除（存于 temp 目录）' 252 94 206 24 $true))
+    $grpBatchExcel.Controls.Add((New-FormLabel '0 = 永不自动删除（存于 temp）' 232 126 224 24 $true))
 
     $btnOpenTemp = New-Object System.Windows.Forms.Button
     $btnOpenTemp.Text = '打开目录'
-    $btnOpenTemp.Location = New-Object System.Drawing.Point((S 464), (S 92))
+    $btnOpenTemp.Location = New-Object System.Drawing.Point((S 464), (S 124))
     $btnOpenTemp.Size = New-Object System.Drawing.Size((S 70), (S 26))
     $btnOpenTemp.Add_Click({
         if (-not (Test-Path -LiteralPath $script:BatchRoot -PathType Container)) {
@@ -1603,32 +1655,32 @@ function Show-SettingsGUI {
     })
     $grpBatchExcel.Controls.Add($btnOpenTemp)
 
-    $grpBatchExcel.Controls.Add((New-FormLabel '图片按原始像素比例写入 CF_HTML 复合表格，可在托盘菜单「历史记录」随时重复制。' 14 126 520 20 $true))
+    $grpBatchExcel.Controls.Add((New-FormLabel '图片按原始像素比例写入 CF_HTML 复合表格，可在托盘「历史记录」重复制。' 14 160 520 20 $true))
 
     $grpBatchHotkeys = New-Object System.Windows.Forms.GroupBox
     $grpBatchHotkeys.Text = '多图记录热键'
-    $grpBatchHotkeys.Location = New-Object System.Drawing.Point((S 10), (S 176))
-    $grpBatchHotkeys.Size = New-Object System.Drawing.Size((S 548), (S 100))
+    $grpBatchHotkeys.Location = New-Object System.Drawing.Point((S 10), (S 212))
+    $grpBatchHotkeys.Size = New-Object System.Drawing.Size((S 548), (S 98))
     $tabBatch.Controls.Add($grpBatchHotkeys)
 
-    $grpBatchHotkeys.Controls.Add((New-FormLabel '开始记录热键:' 14 28 110 24))
+    $grpBatchHotkeys.Controls.Add((New-FormLabel '开始记录热键:' 14 26 110 24))
     $script:HotkeyBoxes.batchStart = New-HotkeyBox ($script:Config.batch.startHotkey)
-    $script:HotkeyBoxes.batchStart.Location = New-Object System.Drawing.Point((S 130), (S 27))
+    $script:HotkeyBoxes.batchStart.Location = New-Object System.Drawing.Point((S 130), (S 25))
     $script:HotkeyBoxes.batchStart.Size = New-Object System.Drawing.Size((S 200), (S 24))
     $grpBatchHotkeys.Controls.Add($script:HotkeyBoxes.batchStart)
 
-    $grpBatchHotkeys.Controls.Add((New-FormLabel '结束记录热键:' 14 62 110 24))
+    $grpBatchHotkeys.Controls.Add((New-FormLabel '结束记录热键:' 14 60 110 24))
     $script:HotkeyBoxes.batchEnd = New-HotkeyBox ($script:Config.batch.endHotkey)
-    $script:HotkeyBoxes.batchEnd.Location = New-Object System.Drawing.Point((S 130), (S 61))
+    $script:HotkeyBoxes.batchEnd.Location = New-Object System.Drawing.Point((S 130), (S 59))
     $script:HotkeyBoxes.batchEnd.Size = New-Object System.Drawing.Size((S 200), (S 24))
     $grpBatchHotkeys.Controls.Add($script:HotkeyBoxes.batchEnd)
 
-    $grpBatchHotkeys.Controls.Add((New-FormLabel ("支持单键、组合键或鼠标侧键；`r`n按退格键 / Delete 清空禁用。") 342 26 192 60 $true))
+    $grpBatchHotkeys.Controls.Add((New-FormLabel ("支持单键、组合键或鼠标侧键；`r`n按退格键 / Delete 清空禁用。") 342 24 192 60 $true))
 
     $grpBatchTips = New-Object System.Windows.Forms.GroupBox
     $grpBatchTips.Text = '使用流程说明'
-    $grpBatchTips.Location = New-Object System.Drawing.Point((S 10), (S 288))
-    $grpBatchTips.Size = New-Object System.Drawing.Size((S 548), (S 136))
+    $grpBatchTips.Location = New-Object System.Drawing.Point((S 10), (S 320))
+    $grpBatchTips.Size = New-Object System.Drawing.Size((S 548), (S 134))
     $tabBatch.Controls.Add($grpBatchTips)
 
     $batchGuide = "1. 按「开始记录」热键（或托盘菜单），在脚本目录\temp\时间戳\ 下创建本次批次。`r`n" +
@@ -1934,6 +1986,8 @@ function Show-SettingsGUI {
         $script:Config.batch.excelRowHeightPt = [double]$script:numRowHeight.Value
         $script:Config.batch.gapRows          = [int]$script:numGapRows.Value
         $script:Config.batch.maxHistory       = [int]$script:numMaxHistory.Value
+        $script:Config.batch.fontFamily       = $script:comboExcelFont.Text.Trim()
+        $script:Config.batch.fontSizePt       = [double]$script:numFontSize.Value
         $script:Config.batch.startHotkey      = $newStatic[2].str
         $script:Config.batch.endHotkey        = $newStatic[3].str
 
@@ -2029,11 +2083,12 @@ function Invoke-SelfTest {
     New-Item -ItemType Directory -Path $tmp | Out-Null
     $imgA = Join-Path $tmp 'img_0001.png'
     $imgB = Join-Path $tmp 'img_0002.png'
-    $cfBytes = [ScreenshotTool.BatchService]::BuildCfHtmlBytes(@($imgA, $imgB), @(400, 500), @(40, 60), 15.0, 2)
+    $cfBytes = [ScreenshotTool.BatchService]::BuildCfHtmlBytes(@($imgA, $imgB), @(400, 500), @(40, 60), 15.0, 2, 'ＭＳ Ｐゴシック', 11.0)
     $cfStr = [System.Text.Encoding]::UTF8.GetString($cfBytes)
     $mStart = [regex]::Match($cfStr, 'StartHTML:(\d+)')
     $mEnd   = [regex]::Match($cfStr, 'EndHTML:(\d+)')
     Assert-True ($mStart.Success -and $mEnd.Success -and ([int]$mEnd.Groups[1].Value -eq $cfBytes.Length)) "CF_HTML EndHTML 精确等于 UTF-8 总字节数"
+    Assert-True ($cfStr.Contains('font-family:"ＭＳ Ｐゴシック";font-size:11pt;')) "CF_HTML 正确写入日语字体名与字号"
     $trCount = ([regex]::Matches($cfStr, '<tr ')).Count
     Assert-True ($trCount -eq (2 + 2 + 3)) "CF_HTML 行数正确 (2行 + 2空行 + 3行 = 7行)"
 
@@ -2085,7 +2140,13 @@ Add-Type -AssemblyName System.Drawing
 if (-not ('ScreenshotTool.CaptureService' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'ScreenshotTool.Core.cs') -ReferencedAssemblies @('System.Windows.Forms.dll', 'System.Drawing.dll') -ErrorAction Stop
 } else {
-    $hasLatest = ('ScreenshotTool.BatchService' -as [type]) -and ('ScreenshotTool.InputService' -as [type]) -and ('ScreenshotTool.HudForm' -as [type]) -and ('ScreenshotTool.RegionSelectorForm' -as [type]) -and ($null -ne [ScreenshotTool.BatchService].GetMethod('BuildCfHtmlFromFiles'))
+    $hasFontOverload = $false
+    if ('ScreenshotTool.BatchService' -as [type]) {
+        foreach ($m in [ScreenshotTool.BatchService].GetMethods()) {
+            if ($m.Name -eq 'BuildCfHtmlBytes' -and $m.GetParameters().Length -eq 7) { $hasFontOverload = $true; break }
+        }
+    }
+    $hasLatest = $hasFontOverload -and ('ScreenshotTool.InputService' -as [type]) -and ('ScreenshotTool.HudForm' -as [type]) -and ('ScreenshotTool.RegionSelectorForm' -as [type])
     if (-not $hasLatest) {
         [void][System.Windows.Forms.MessageBox]::Show('检测到旧版代码缓存，请关闭并重新打开 PowerShell 窗口后再次运行本工具。', '截图工具')
         exit 1
